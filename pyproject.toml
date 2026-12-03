@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "originpro-mcp"
+version = "0.1.0"
+description = "Windows OriginPro MCP server with COM/originpro automation, dialog safety, session memory, and bundled Markdown knowledge"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.28,<2",
+    "originpro>=1.1; sys_platform == 'win32'",
+    "pywin32>=308; sys_platform == 'win32'",
+]
+keywords = ["originpro", "originlab", "mcp", "model-context-protocol", "scientific-computing", "windows"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.scripts]
+originpro-mcp = "originpro_mcp.server:main"
+originpro-mcp-server = "originpro_mcp.server:main"
+
+[tool.setuptools.packages.find]
+include = ["originpro_mcp*", "knowledge*"]
+
+[tool.setuptools.package-data]
+knowledge = ["**/*.md", "*.json"]

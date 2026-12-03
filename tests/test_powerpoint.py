@@ -1,0 +1,262 @@
+"""Unit tests for PowerPoint OLE export (bridge.copy_graph_ole & originpro_mcp.powerpoint)."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from originpro_mcp import bridge, powerpoint
+
+
+class _FakeGraph:
+    def __init__(self, name: str, lname: str = "") -> None:
+        self.name = name
+        self.lname = lname
+        self.copy_calls: list[tuple[str, int]] = []
+
+    def copy_page(self, fmt: str, ratio: int = 100) -> None:
+        self.copy_calls.append((fmt, ratio))
+
+
+class _FakeShape:
+    def __init__(self, width: float = 800.0, height: float = 400.0, top: float = 0.0) -> None:
+        self.Width = width
+        self.Height = height
+        self.Top = top
+        self.Left = 0.0
+        self.LockAspectRatio = 0
+        self.TextFrame = MagicMock()
+
+
+class _FakeSlide:
+    def __init__(self, layout: int, shape_width: float = 800.0, shape_height: float = 400.0, paste_failures: int = 0) -> None:
+        self.layout = layout
+        self._paste_failures = paste_failures
+        self.paste_attempts = 0
+        self.pasted_shape = _FakeShape(width=shape_width, height=shape_height)
+        self.title_shape = _FakeShape(width=860.0, height=48.0, top=20.0)
+        self.Shapes = MagicMock()
+        self.Shapes.Title = self.title_shape
+        self.Shapes.Paste.side_effect = self._paste
+
+    def _paste(self) -> _FakeShape:
+        self.paste_attempts += 1
+        if self.paste_attempts <= self._paste_failures:
+            raise RuntimeError("Clipboard temporarily busy")
+        return self.pasted_shape
+
+
+class _FakePresentation:
+    def __init__(self, slide_width: float = 960.0, slide_height: float = 540.0, initial_slides: int = 0) -> None:
+        self.PageSetup = MagicMock(SlideWidth=slide_width, SlideHeight=slide_height)
+        self.slides: list[_FakeSlide] = []
+        self.saved_paths: list[str] = []
+        self._initial_slides = initial_slides
+
+        self.Slides = MagicMock()
+        type(self.Slides).Count = property(lambda _s: self._initial_slides + len(self.slides))
+        self.Slides.Add.side_effect = self._add_slide
+
+    def _add_slide(self, index: int, layout: int) -> _FakeSlide:
+        slide = _FakeSlide(layout=layout)
+        self.slides.append(slide)
+        return slide
+
+    def SaveAs(self, path: str) -> None:
+        self.saved_paths.append(path)
+
+
+class TestPowerPointExport(unittest.TestCase):
+    def test_copy_graph_ole_clamps_ratio_and_handles_missing(self) -> None:
+        gp = _FakeGraph("Graph1", "Fit Plot")
+        fake_op = MagicMock()
+        fake_op.find_graph.side_effect = lambda name="": gp if name in ("", "Graph1") else None
+
+        with (
+            patch.object(bridge, "get_origin_dialogs", return_value=[]),
+            patch.object(bridge, "_attach_existing_origin", return_value=fake_op),
+        ):
+            res = bridge.copy_graph_ole(graph_name="Graph1", ratio=999)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["graph"], "Graph1")
+            self.assertEqual(res["long_name"], "Fit Plot")
+            self.assertEqual(res["format"], "OLE")
+            self.assertEqual(res["ratio"], 400)
+            self.assertEqual(gp.copy_calls, [("OLE", 400)])
+
+            res_low = bridge.copy_graph_ole(ratio=1)
+            self.assertTrue(res_low["ok"])
+            self.assertEqual(res_low["ratio"], 10)
+
+            res_missing = bridge.copy_graph_ole(graph_name="NoSuchGraph")
+            self.assertFalse(res_missing["ok"])
+            self.assertIn("NoSuchGraph", res_missing["error"])
+
+    def test_send_graphs_to_powerpoint_validation_and_empty_project(self) -> None:
+        self.assertFalse(powerpoint.send_graphs_to_powerpoint(graphs=[])["ok"])
+        self.assertFalse(powerpoint.send_graphs_to_powerpoint(ppt_path="report.txt")["ok"])
+
+        fake_op = MagicMock()
+        fake_op.pages.return_value = iter([])
+        with (
+            patch.object(bridge, "get_origin_dialogs", return_value=[]),
+            patch.object(bridge, "_attach_existing_origin", return_value=fake_op),
+        ):
+            res = powerpoint.send_graphs_to_powerpoint()
+        self.assertFalse(res["ok"])
+        self.assertIn("No graphs found", res["error"])
+
+    def test_send_graphs_to_powerpoint_missing_powerpoint_error(self) -> None:
+        gp = _FakeGraph("Graph1", "Plot 1")
+        fake_op = MagicMock()
+        fake_op.pages.return_value = iter([gp])
+
+        with (
+            patch.object(bridge, "get_origin_dialogs", return_value=[]),
+            patch.object(bridge, "_attach_existing_origin", return_value=fake_op),
+            patch.object(powerpoint, "_dispatch_powerpoint", side_effect=RuntimeError("No PowerPoint")),
+        ):
+            res = powerpoint.send_graphs_to_powerpoint()
+        self.assertFalse(res["ok"])
+        self.assertIn("copy_graph_ole", res["error"])
+
+    def test_send_graphs_to_powerpoint_new_deck_titles_and_centering(self) -> None:
+        gp1 = _FakeGraph("Graph1", "Gaussian Fit")
+        gp2 = _FakeGraph("Graph2", "")
+        fake_op = MagicMock()
+        fake_op.pages.return_value = iter([gp1, gp2])
+
+        pres = _FakePresentation(slide_width=960.0, slide_height=540.0)
+        fake_ppt = MagicMock()
+        fake_ppt.Presentations.Add.return_value = pres
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_pptx = Path(tmp) / "nested" / "deck.pptx"
+            with (
+                patch.object(bridge, "get_origin_dialogs", return_value=[]),
+                patch.object(bridge, "_attach_existing_origin", return_value=fake_op),
+                patch.object(powerpoint, "_dispatch_powerpoint", return_value=fake_ppt),
+            ):
+                res = powerpoint.send_graphs_to_powerpoint(ppt_path=str(out_pptx), ratio=150)
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["slide_count_added"], 2)
+            self.assertEqual(res["graphs"], ["Graph1", "Graph2"])
+            self.assertTrue(res["saved"])
+            self.assertEqual(res["format"], "OLE")
+            self.assertEqual(res["ppt_path"], str(out_pptx.resolve()))
+
+        fake_ppt.Presentations.Add.assert_called_once()
+        fake_ppt.Presentations.Open.assert_not_called()
+        self.assertEqual(gp1.copy_calls, [("OLE", 150)])
+        self.assertEqual(gp2.copy_calls, [("OLE", 150)])
+
+        s1, s2 = pres.slides
+        self.assertEqual(s1.layout, powerpoint.PP_LAYOUT_TITLE_ONLY)
+        self.assertEqual(s1.title_shape.TextFrame.TextRange.Text, "Gaussian Fit")
+        self.assertEqual(s2.title_shape.TextFrame.TextRange.Text, "Graph2")
+
+        # Aspect ratio 800:400 = 2.0 preserved, centered horizontally, placed below title
+        shape1 = s1.pasted_shape
+        self.assertAlmostEqual(shape1.Width / shape1.Height, 2.0, places=5)
+        self.assertAlmostEqual(shape1.Left, (960.0 - shape1.Width) / 2.0, places=5)
+        self.assertGreaterEqual(shape1.Top, s1.title_shape.Top + s1.title_shape.Height)
+
+    def test_send_graphs_to_powerpoint_append_vs_overwrite_and_paste_retry(self) -> None:
+        gp = _FakeGraph("Graph1", "Plot 1")
+        fake_op = MagicMock()
+        fake_op.find_graph.return_value = gp
+
+        pres_open = _FakePresentation(initial_slides=3)
+        slide_with_retry = _FakeSlide(layout=powerpoint.PP_LAYOUT_BLANK, shape_width=400.0, shape_height=800.0, paste_failures=2)
+        pres_open.Slides.Add.side_effect = lambda _idx, _layout: pres_open.slides.append(slide_with_retry) or slide_with_retry
+
+        fake_ppt = MagicMock()
+        fake_ppt.Presentations.Open.return_value = pres_open
+        fake_ppt.Presentations.Add.return_value = _FakePresentation()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = Path(tmp) / "existing.pptx"
+            existing.write_bytes(b"placeholder")
+
+            with (
+                patch.object(bridge, "get_origin_dialogs", return_value=[]),
+                patch.object(bridge, "_attach_existing_origin", return_value=fake_op),
+                patch.object(powerpoint, "_dispatch_powerpoint", return_value=fake_ppt),
+                patch.object(powerpoint.time, "sleep") as mock_sleep,
+            ):
+                res_append = powerpoint.send_graphs_to_powerpoint(
+                    graphs=["Graph1"],
+                    ppt_path=str(existing),
+                    add_titles=False,
+                    append=True,
+                    save=False,
+                )
+                self.assertTrue(res_append["ok"])
+                self.assertFalse(res_append["saved"])
+                fake_ppt.Presentations.Open.assert_called_once_with(str(existing.resolve()))
+                self.assertEqual(slide_with_retry.paste_attempts, 3)
+                self.assertEqual(mock_sleep.call_count, 2)
+                self.assertAlmostEqual(
+                    slide_with_retry.pasted_shape.Width / slide_with_retry.pasted_shape.Height,
+                    0.5,
+                    places=5,
+                )
+
+                res_new = powerpoint.send_graphs_to_powerpoint(
+                    graphs=["Graph1"],
+                    ppt_path=str(existing),
+                    append=False,
+                    save=True,
+                )
+                self.assertTrue(res_new["ok"])
+                self.assertTrue(res_new["saved"])
+                fake_ppt.Presentations.Add.assert_called_once()
+
+    def test_dispatch_powerpoint_repairs_broken_gen_py_and_falls_back(self) -> None:
+        import win32com.client  # type: ignore[import-untyped]
+        import win32com.client.dynamic  # type: ignore[import-untyped]
+        import win32com.client.gencache as gencache  # type: ignore[import-untyped]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gen_dir = Path(tmp)
+            broken = gen_dir / "91493440-5A91-11CF-8700-00AA0060263Bx0x2x12"
+            (broken / "__pycache__").mkdir(parents=True)
+            healthy = gen_dir / "00000000-0000-0000-0000-000000000000x0x1x0"
+            healthy.mkdir()
+            (healthy / "__init__.py").write_text("# ok\n", encoding="utf-8")
+
+            fake_ppt = MagicMock()
+            err = AttributeError(
+                "module 'win32com.gen_py.91493440-5A91-11CF-8700-00AA0060263Bx0x2x12' "
+                "has no attribute 'CLSIDToClassMap'"
+            )
+            with (
+                patch.object(gencache, "GetGeneratePath", return_value=str(gen_dir)),
+                patch.object(gencache, "__init__", return_value=None),
+                patch.object(win32com.client, "Dispatch", side_effect=[err, fake_ppt]) as mock_dispatch,
+            ):
+                got = powerpoint._dispatch_powerpoint()
+
+            self.assertIs(got, fake_ppt)
+            self.assertEqual(mock_dispatch.call_count, 2)
+            self.assertFalse(broken.exists())
+            self.assertTrue(healthy.exists())
+
+            fallback_ppt = MagicMock()
+            with (
+                patch.object(gencache, "GetGeneratePath", return_value=str(gen_dir)),
+                patch.object(gencache, "__init__", return_value=None),
+                patch.object(win32com.client, "Dispatch", side_effect=[err, err]),
+                patch.object(win32com.client.dynamic, "Dispatch", return_value=fallback_ppt) as mock_dyn,
+            ):
+                got_fallback = powerpoint._dispatch_powerpoint()
+
+            self.assertIs(got_fallback, fallback_ppt)
+            mock_dyn.assert_called_once_with("PowerPoint.Application")
+
+
+if __name__ == "__main__":
+    unittest.main()

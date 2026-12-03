@@ -1,0 +1,99 @@
+{
+  "version": 1,
+  "documents": [
+    {
+      "document_id": "labtalk_essentials",
+      "title": "LabTalk Essentials (OriginPro 2025)",
+      "collection": "guides",
+      "path": "curated/labtalk_essentials.md",
+      "tags": [
+        "labtalk",
+        "variables",
+        "doc",
+        "range",
+        "scripting",
+        "pitfalls"
+      ],
+      "summary": "LabTalk variables, system string registers (%X, %G, %H), doc -e loops, range notation, substitution, and common pitfalls.",
+      "sha256": "059ecf7dbc6521bd3709da459d3249699005522b52598857e1f9b459fd3ac0cf"
+    },
+    {
+      "document_id": "originpro_python_api",
+      "title": "OriginPro Python API (originpro)",
+      "collection": "guides",
+      "path": "curated/originpro_python_api.md",
+      "tags": [
+        "python",
+        "originpro",
+        "attach",
+        "detach",
+        "wbook",
+        "wsheet",
+        "gpage",
+        "glayer",
+        "notes",
+        "pe",
+        "labtalk"
+      ],
+      "summary": "Connecting with op.attach/detach, WBook/WSheet, GPage/GLayer, Notes, Project Explorer (pe), and LabTalk bridge functions.",
+      "sha256": "b8840486e967005493e34504d3522470742a6f934247b7fc9311c38734a7e0aa"
+    },
+    {
+      "document_id": "xfunctions_and_analysis",
+      "title": "X-Functions and Analysis (OriginPro 2025)",
+      "collection": "guides",
+      "path": "curated/xfunctions_and_analysis.md",
+      "tags": [
+        "xfunction",
+        "impasc",
+        "expgraph",
+        "fitlr",
+        "nlbegin",
+        "nlfit",
+        "smooth",
+        "fft1",
+        "stats",
+        "analysis"
+      ],
+      "summary": "X-Function syntax and key OriginPro 2025 analysis/IO commands: impASC, expGraph, fitlr, nlbegin/nlfit/nlend, smooth, fft1, and stats.",
+      "sha256": "f5979e564b5bbc55702d2cb6bfcee49ad1c018628920eea8f22200a2e5220243"
+    },
+    {
+      "document_id": "graphing_and_export",
+      "title": "Graphing and Export (OriginPro 2025)",
+      "collection": "guides",
+      "path": "curated/graphing_and_export.md",
+      "tags": [
+        "graph",
+        "plot",
+        "add_plot",
+        "axes",
+        "limits",
+        "scales",
+        "save_fig",
+        "dpi",
+        "export"
+      ],
+      "summary": "Creating graphs, add_plot, styling, axis limits and log/linear scales, and exporting figures with save_fig, DPI, and width settings.",
+      "sha256": "c14c96c387c556db1d0345edaf00c307896e85b06ab4a739b2240f42f5227b30"
+    },
+    {
+      "document_id": "project_and_data_management",
+      "title": "Project and Data Management (OriginPro 2025)",
+      "collection": "guides",
+      "path": "curated/project_and_data_management.md",
+      "tags": [
+        "project",
+        "opju",
+        "opj",
+        "pe",
+        "folders",
+        "columns",
+        "designations",
+        "labels"
+      ],
+      "summary": "Project Explorer folders, .opju vs .opj formats, X/Y/Z/E/L column designations, and L/U/C/F/P worksheet label rows.",
+      "sha256": "cd1a97490698c59462886d1a4bf7aaf0212f52fc7a8890c6d4d95ab603354206"
+    }
+  ]
+}
