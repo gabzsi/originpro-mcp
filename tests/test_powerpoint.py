@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -226,6 +227,7 @@ class TestPowerPointExport(unittest.TestCase):
                 self.assertTrue(res_new["saved"])
                 fake_ppt.Presentations.Add.assert_called_once()
 
+    @unittest.skipUnless(sys.platform == "win32", "Requires pywin32 on Windows")
     def test_dispatch_powerpoint_repairs_broken_gen_py_and_falls_back(self) -> None:
         import win32com.client  # type: ignore[import-untyped]
         import win32com.client.dynamic  # type: ignore[import-untyped]

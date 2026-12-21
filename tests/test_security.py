@@ -74,7 +74,7 @@ print(json.dumps({"import_ok": True}))
         self.assertEqual(proc.returncode, 0, msg=f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}")
         self.assertTrue(json.loads(proc.stdout.strip())["import_ok"])
 
-        # Real stdio JSON-RPC initialize + tools/list round-trip
+        # Real interactive stdio JSON-RPC initialize + tools/list round-trip
         init_req = json.dumps(
             {
                 "jsonrpc": "2.0",
@@ -96,24 +96,46 @@ print(json.dumps({"import_ok": True}))
         env = dict(os.environ)
         env[config.ORIGIN_TOOL_PROFILE_ENV] = "analyze"
         env["PYTHONDONTWRITEBYTECODE"] = "1"
-        stdio_proc = subprocess.run(
+        stdio_proc = subprocess.Popen(
             [sys.executable, "-B", "-m", "originpro_mcp", "--profile", "read-only"],
             cwd=str(repo_root),
             env=env,
-            input=f"{init_req}\n{initialized_notif}\n{list_req}\n",
-            capture_output=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=20,
         )
-        self.assertEqual(stdio_proc.returncode, 0, msg=f"stderr:\n{stdio_proc.stderr}")
-        responses = {}
-        for line in stdio_proc.stdout.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            msg = json.loads(line)
-            if "id" in msg:
-                responses[msg["id"]] = msg
+        assert stdio_proc.stdin is not None and stdio_proc.stdout is not None
+        responses: dict[int, dict] = {}
+        try:
+            stdio_proc.stdin.write(init_req + "\n")
+            stdio_proc.stdin.flush()
+            while 1 not in responses:
+                line = stdio_proc.stdout.readline()
+                if not line:
+                    break
+                msg = json.loads(line)
+                if "id" in msg:
+                    responses[msg["id"]] = msg
+
+            stdio_proc.stdin.write(initialized_notif + "\n" + list_req + "\n")
+            stdio_proc.stdin.flush()
+            while 2 not in responses:
+                line = stdio_proc.stdout.readline()
+                if not line:
+                    break
+                msg = json.loads(line)
+                if "id" in msg:
+                    responses[msg["id"]] = msg
+        finally:
+            stdio_proc.stdin.close()
+            try:
+                stdio_proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                stdio_proc.kill()
+                stdio_proc.wait(timeout=5)
+        stderr_out = stdio_proc.stderr.read() if stdio_proc.stderr is not None else ""
+        self.assertEqual(stdio_proc.returncode, 0, msg=f"stderr:\n{stderr_out}")
         self.assertIn(1, responses)
         self.assertEqual(responses[1]["result"]["serverInfo"]["name"], "originpro-mcp")
         self.assertIn(2, responses)

@@ -62,9 +62,9 @@ def _sanitize_value(key: str, value: Any, depth: int = 0) -> Any:
             ]
         return [_sanitize_value(key, v, depth + 1) for v in value]
     if isinstance(value, str):
-        # Strip directory prefixes from obvious Windows/POSIX paths for privacy
+        # Strip directory prefixes from obvious Windows/POSIX paths for privacy (cross-platform)
         if ("path" in lower_key or "file" in lower_key) and ("\\" in value or "/" in value):
-            value = Path(value).name or value
+            value = value.replace("\\", "/").rsplit("/", 1)[-1] or value
         value = redact_paths(value)
         if len(value) > 500:
             return value[:480] + f"...({len(value)} chars)"

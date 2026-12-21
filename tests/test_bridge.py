@@ -1007,7 +1007,7 @@ class TestBridgeValidationAndOperations(unittest.TestCase):
         # Shared deadline: 100.0 + 20.0 = 120.0; at t=105.0 remaining timeout is 15.0 (< 20.0)
         self.assertEqual(captured_timeouts, [15.0])
 
-        # Verify show=False sets wShowWindow=0
+        # Verify show=False sets wShowWindow=0 on Windows (STARTUPINFO is Windows-only)
         with (
             patch.object(bridge, "find_origin_executable", return_value=fake_exe),
             patch.object(bridge, "list_origin_processes", side_effect=[[], [visible_proc], [visible_proc], [visible_proc]]),
@@ -1019,7 +1019,8 @@ class TestBridgeValidationAndOperations(unittest.TestCase):
             res_hidden = bridge.ensure_origin(show=False, timeout=15.0)
         self.assertTrue(res_hidden["ok"])
         self.assertEqual(mock_popen_hidden.call_args.args[0], [r"C:\Origin\Origin64.exe"])
-        self.assertEqual(mock_popen_hidden.call_args.kwargs["startupinfo"].wShowWindow, 0)
+        if hasattr(subprocess, "STARTUPINFO"):
+            self.assertEqual(mock_popen_hidden.call_args.kwargs["startupinfo"].wShowWindow, 0)
 
     def test_launch_origin_detached_fallbacks(self) -> None:
         exe_path = Path(r"C:\Origin\Origin64.exe")
@@ -1044,10 +1045,12 @@ class TestBridgeValidationAndOperations(unittest.TestCase):
         self.assertEqual(mock_popen.call_args_list[0].args[0], ["explorer.exe", str(exe_path)])
         self.assertEqual(mock_popen.call_args_list[1].args[0], [str(exe_path)])
         self.assertEqual(mock_popen.call_args_list[1].kwargs["creationflags"], base_flags | breakaway_flag)
-        self.assertEqual(mock_popen.call_args_list[1].kwargs["startupinfo"].wShowWindow, 4)
+        if hasattr(subprocess, "STARTUPINFO"):
+            self.assertEqual(mock_popen.call_args_list[1].kwargs["startupinfo"].wShowWindow, 4)
         self.assertEqual(mock_popen.call_args_list[2].args[0], [str(exe_path)])
         self.assertEqual(mock_popen.call_args_list[2].kwargs["creationflags"], base_flags)
-        self.assertEqual(mock_popen.call_args_list[2].kwargs["startupinfo"].wShowWindow, 4)
+        if hasattr(subprocess, "STARTUPINFO"):
+            self.assertEqual(mock_popen.call_args_list[2].kwargs["startupinfo"].wShowWindow, 4)
 
         # show=False: skips explorer.exe -> tries breakaway -> falls back on OSError
         with (
@@ -1063,9 +1066,11 @@ class TestBridgeValidationAndOperations(unittest.TestCase):
         self.assertEqual(mock_popen_hidden.call_count, 2)
         self.assertEqual(mock_popen_hidden.call_args_list[0].args[0], [str(exe_path)])
         self.assertEqual(mock_popen_hidden.call_args_list[0].kwargs["creationflags"], base_flags | breakaway_flag)
-        self.assertEqual(mock_popen_hidden.call_args_list[0].kwargs["startupinfo"].wShowWindow, 0)
+        if hasattr(subprocess, "STARTUPINFO"):
+            self.assertEqual(mock_popen_hidden.call_args_list[0].kwargs["startupinfo"].wShowWindow, 0)
         self.assertEqual(mock_popen_hidden.call_args_list[1].kwargs["creationflags"], base_flags)
-        self.assertEqual(mock_popen_hidden.call_args_list[1].kwargs["startupinfo"].wShowWindow, 0)
+        if hasattr(subprocess, "STARTUPINFO"):
+            self.assertEqual(mock_popen_hidden.call_args_list[1].kwargs["startupinfo"].wShowWindow, 0)
 
     def test_ensure_origin_reports_headless_pids_when_attach_fails(self) -> None:
         headless = [
