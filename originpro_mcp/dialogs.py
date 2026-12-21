@@ -10,10 +10,13 @@ import ctypes
 import json
 import subprocess
 import sys
-from ctypes import WINFUNCTYPE, byref, create_unicode_buffer, wintypes
+from ctypes import byref, create_unicode_buffer, wintypes
 from typing import Any
 
 from .config import ORIGIN_EXECUTABLE_NAMES
+
+# WINFUNCTYPE only exists on Windows; keep module attribute so tests can patch it safely.
+WINFUNCTYPE = getattr(ctypes, "WINFUNCTYPE", None)
 
 _WM_CLOSE = 0x0010
 _SW_SHOWNOACTIVATE = 4
@@ -112,7 +115,7 @@ def list_origin_processes() -> list[dict[str, Any]]:
     EnumWindows with ``main_hwnd``, ``main_window_title``, and ``visible``.
     """
     dll = _windll()
-    if dll is None:
+    if dll is None or WINFUNCTYPE is None:
         return []
 
     seen: dict[int, dict[str, Any]] = {}
@@ -194,7 +197,7 @@ def get_origin_dialogs(include_uia: bool = False) -> list[dict[str, Any]]:
     (``ok``, ``title``, ``texts``, ``buttons``) via ``inspect_dialog_uia(hwnd)``.
     """
     dll = _windll()
-    if dll is None:
+    if dll is None or WINFUNCTYPE is None:
         return []
 
     dialogs: list[dict[str, Any]] = []

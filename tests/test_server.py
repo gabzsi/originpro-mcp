@@ -91,6 +91,7 @@ class TestServer(unittest.TestCase):
             append=True,
             save=True,
             visible=True,
+            overwrite=False,
             timeout=None,
         )
         self.assertEqual(help_res[1]["count"], 1)
@@ -266,6 +267,7 @@ class TestServer(unittest.TestCase):
                 "run",
                 side_effect=lambda: call_order.append("run"),
             ),
+            patch.object(server.sys, "argv", ["originpro-mcp"]),
         ):
             server.main()
         self.assertEqual(call_order, ["warmup", "run"])

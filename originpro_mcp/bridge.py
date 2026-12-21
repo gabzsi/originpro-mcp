@@ -40,6 +40,8 @@ from .config import (
     STARTUP_POLL_SECONDS,
     STARTUP_TIMEOUT_SECONDS,
     find_origin_executable,
+    get_max_cells,
+    get_max_rows,
 )
 from .dialogs import (
     get_origin_dialogs,
@@ -47,22 +49,61 @@ from .dialogs import (
     show_window_no_activate,
 )
 from .preferences import get_user_preferences, hex_to_rgb, sample_palette
+from .safety import (
+    check_labtalk_preflight,
+    check_xfunction_preflight,
+    redact_paths,
+    validate_path_in_allowed_dirs,
+)
 
-try:
-    import pythoncom
-except Exception as _exc:
-    pythoncom = None
-    _PYTHONCOM_IMPORT_ERROR: str | None = str(_exc)
-else:
+# Sentinel indicating lazy Windows-only modules have not been imported yet.
+_UNSET: Any = object()
+pythoncom: Any = _UNSET
+_PYTHONCOM_IMPORT_ERROR: str | None = None
+_op: Any = _UNSET
+_ORIGINPRO_IMPORT_ERROR: str | None = None
+
+
+def _get_pythoncom() -> Any:
+    """Lazily import pythoncom on Windows; honor direct test patches on module globals."""
+    global pythoncom, _PYTHONCOM_IMPORT_ERROR
+    if pythoncom is not _UNSET:
+        return pythoncom
+    if sys.platform != "win32":
+        pythoncom = None
+        _PYTHONCOM_IMPORT_ERROR = "pywin32/pythoncom COM automation is only supported on Windows."
+        return None
+    try:
+        import pythoncom as _mod  # type: ignore[import-untyped]
+    except Exception as exc:  # noqa: BLE001
+        pythoncom = None
+        _PYTHONCOM_IMPORT_ERROR = str(exc)
+        return None
+    pythoncom = _mod
     _PYTHONCOM_IMPORT_ERROR = None
+    return pythoncom
 
-try:
-    import originpro as _op
-except Exception as _exc:
-    _op = None
-    _ORIGINPRO_IMPORT_ERROR: str | None = str(_exc)
-else:
+
+def _get_originpro() -> Any:
+    """Lazily import originpro on Windows; honor direct test patches on module globals."""
+    global _op, _ORIGINPRO_IMPORT_ERROR
+    if _op is not _UNSET:
+        return _op
+    if sys.platform != "win32":
+        _op = None
+        _ORIGINPRO_IMPORT_ERROR = (
+            "OriginPro COM automation via 'originpro' is only supported on Windows with OriginPro installed."
+        )
+        return None
+    try:
+        import originpro as _mod  # type: ignore[import-untyped]
+    except Exception as exc:  # noqa: BLE001
+        _op = None
+        _ORIGINPRO_IMPORT_ERROR = str(exc)
+        return None
+    _op = _mod
     _ORIGINPRO_IMPORT_ERROR = None
+    return _op
 
 _SAFE_XF_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SAFE_VAR_NAME_RE = re.compile(r"^[A-Za-z_%@][A-Za-z0-9_.%@$]*$")
@@ -163,11 +204,12 @@ def _clamp_timeout(timeout: float | None, default: float = DEFAULT_COMMAND_TIMEO
 
 
 def _require_originpro() -> Any:
-    if _op is None:
+    op = _get_originpro()
+    if op is None:
         raise RuntimeError(
             f"The 'originpro' Python package is unavailable: {_ORIGINPRO_IMPORT_ERROR}"
         )
-    return _op
+    return op
 
 
 def _sanitize_json_value(val: Any) -> Any:
@@ -187,14 +229,15 @@ def _sanitize_json_value(val: Any) -> Any:
 
 @contextmanager
 def _com_apartment():
-    if pythoncom is not None:
-        pythoncom.CoInitialize()
+    pc = _get_pythoncom()
+    if pc is not None:
+        pc.CoInitialize()
     try:
         yield
     finally:
-        if pythoncom is not None:
+        if pc is not None:
             try:
-                pythoncom.CoUninitialize()
+                pc.CoUninitialize()
             except Exception:
                 pass
 
@@ -204,7 +247,8 @@ def _is_origin_attached_sta() -> bool:
     if _attached_pid is not None:
         return True
     try:
-        return _op is not None and bool(_op.po)
+        op = None if _op is _UNSET else _op
+        return op is not None and bool(op.po)
     except Exception:
         return False
 
@@ -213,8 +257,9 @@ def _detach_origin_locked_sta() -> None:
     """Release OriginPro COM proxy on the STA worker thread so Origin can close cleanly."""
     global _attached_pid
     try:
-        if _op is not None and bool(_op.po):
-            _op.detach()
+        op = None if _op is _UNSET else _op
+        if op is not None and bool(op.po):
+            op.detach()
     except Exception:
         pass
     finally:
@@ -305,7 +350,7 @@ def run_serialized(
     if error_box:
         return {
             "ok": False,
-            "error": str(error_box[0]),
+            "error": redact_paths(str(error_box[0])),
             "dialogs": get_origin_dialogs(),
         }
 
@@ -321,21 +366,23 @@ def origin_status() -> dict[str, Any]:
     procs = list_origin_processes()
     dialogs = get_origin_dialogs()
     exe_path = find_origin_executable()
+    op = _get_originpro()
+    pc = _get_pythoncom()
 
     base_info: dict[str, Any] = {
         "ok": True,
         "running": bool(procs),
         "processes": procs,
         "dialogs": dialogs,
-        "origin_exe": str(exe_path) if exe_path else None,
-        "originpro_available": _op is not None,
-        "originpro_error": _ORIGINPRO_IMPORT_ERROR,
-        "pythoncom_available": pythoncom is not None,
-        "pythoncom_error": _PYTHONCOM_IMPORT_ERROR,
+        "origin_exe": redact_paths(str(exe_path)) if exe_path else None,
+        "originpro_available": op is not None,
+        "originpro_error": redact_paths(_ORIGINPRO_IMPORT_ERROR) if _ORIGINPRO_IMPORT_ERROR else None,
+        "pythoncom_available": pc is not None,
+        "pythoncom_error": redact_paths(_PYTHONCOM_IMPORT_ERROR) if _PYTHONCOM_IMPORT_ERROR else None,
         "worker_busy": _worker_lock.locked(),
     }
 
-    if not procs or _op is None or dialogs or _worker_lock.locked():
+    if not procs or op is None or dialogs or _worker_lock.locked():
         return base_info
 
     def _probe() -> dict[str, Any]:
@@ -515,23 +562,47 @@ def ensure_origin(
     return res
 
 
-def execute_labtalk(script: str, timeout: float | None = None) -> dict[str, Any]:
+def execute_labtalk(
+    script: str,
+    timeout: float | None = None,
+    *,
+    _preflight_checked: bool = False,
+) -> dict[str, Any]:
     """Execute LabTalk script in OriginPro and return status."""
     if not isinstance(script, str) or not script.strip():
         return {"ok": False, "error": "script must be a non-empty LabTalk string."}
     if len(script.encode("utf-8")) > MAX_LABTALK_BYTES:
         return {"ok": False, "error": f"script exceeds {MAX_LABTALK_BYTES} UTF-8 bytes."}
 
+    preflight_warning: str | None = None
+    if not _preflight_checked:
+        pf = check_labtalk_preflight(script)
+        if not pf["allowed"]:
+            return {
+                "ok": False,
+                "error": pf["message"],
+                "preflight_findings": pf["findings"],
+                "preflight_mode": pf["mode"],
+            }
+        if pf["message"]:
+            preflight_warning = pf["message"]
+
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
         ok = bool(op.lt_exec(script))
-        return {
+        payload: dict[str, Any] = {
             "ok": ok,
             "executed": True,
             "error": None if ok else "OriginPro reported LabTalk execution failure.",
         }
+        if preflight_warning:
+            payload["preflight_warning"] = preflight_warning
+        return payload
 
-    return run_serialized("execute_labtalk", _op_fn, timeout=timeout)
+    res = run_serialized("execute_labtalk", _op_fn, timeout=timeout)
+    if preflight_warning and "preflight_warning" not in res:
+        res["preflight_warning"] = preflight_warning
+    return res
 
 
 def run_xfunction(
@@ -565,7 +636,18 @@ def run_xfunction(
                 parts.append(f'{key}:="{escaped}"')
 
     cmd = " ".join(parts) + ";"
-    res = execute_labtalk(cmd, timeout=timeout)
+    pf = check_xfunction_preflight(clean_name, cmd)
+    if not pf["allowed"]:
+        return {
+            "ok": False,
+            "error": pf["message"],
+            "command": cmd,
+            "preflight_findings": pf["findings"],
+            "preflight_mode": pf["mode"],
+        }
+    res = execute_labtalk(cmd, timeout=timeout, _preflight_checked=True)
+    if pf["message"]:
+        res["preflight_warning"] = pf["message"]
     res["command"] = cmd
     return res
 
@@ -577,9 +659,11 @@ def open_project(
     timeout: float | None = None,
 ) -> dict[str, Any]:
     """Open an Origin project (.opju / .opj)."""
-    file_path = Path(path).expanduser().resolve()
+    file_path, scope_err = validate_path_in_allowed_dirs(path)
+    if scope_err or file_path is None:
+        return {"ok": False, "error": scope_err or "Invalid project path."}
     if not file_path.is_file():
-        return {"ok": False, "error": f"File not found: {file_path}"}
+        return {"ok": False, "error": f"File not found: {redact_paths(str(file_path))}"}
     if file_path.suffix.lower() not in _PROJECT_EXTENSIONS:
         return {
             "ok": False,
@@ -591,21 +675,35 @@ def open_project(
         ok = bool(op.open(str(file_path), readonly=readonly, asksave=ask_save))
         return {
             "ok": ok,
-            "path": str(file_path),
+            "path": redact_paths(str(file_path)),
             "readonly": readonly,
-            "error": None if ok else f"OriginPro failed to open {file_path}",
+            "error": None if ok else f"OriginPro failed to open {redact_paths(str(file_path))}",
         }
 
     return run_serialized("open_project", _op_fn, timeout=timeout or 60.0)
 
 
-def save_project(path: str = "", timeout: float | None = None) -> dict[str, Any]:
+def save_project(
+    path: str = "",
+    overwrite: bool = False,
+    timeout: float | None = None,
+) -> dict[str, Any]:
     """Save current Origin project (or Save As to a given .opju path)."""
     target = ""
     if path and path.strip():
-        p = Path(path).expanduser().resolve()
+        p, scope_err = validate_path_in_allowed_dirs(path)
+        if scope_err or p is None:
+            return {"ok": False, "error": scope_err or "Invalid save path."}
         if p.suffix.lower() not in (".opju", ".opj"):
             return {"ok": False, "error": "Save path must end with .opju or .opj."}
+        if p.exists() and not overwrite:
+            return {
+                "ok": False,
+                "error": (
+                    f"Refusing to overwrite existing project file '{p.name}'. "
+                    "Pass overwrite=True to replace it or choose a new filename."
+                ),
+            }
         p.parent.mkdir(parents=True, exist_ok=True)
         target = str(p)
 
@@ -615,7 +713,7 @@ def save_project(path: str = "", timeout: float | None = None) -> dict[str, Any]
         current = op.get_lt_str("%X") + op.get_lt_str("%G")
         return {
             "ok": ok,
-            "saved_path": target or current,
+            "saved_path": redact_paths(target or current),
             "error": None if ok else "OriginPro failed to save the project.",
         }
 
@@ -623,9 +721,11 @@ def save_project(path: str = "", timeout: float | None = None) -> dict[str, Any]
 
 
 def _validate_import_file(path: str) -> tuple[Path | None, str | None]:
-    file_path = Path(path).expanduser().resolve()
+    file_path, scope_err = validate_path_in_allowed_dirs(path)
+    if scope_err or file_path is None:
+        return None, scope_err or "Invalid import path."
     if not file_path.is_file():
-        return None, f"File not found: {file_path}"
+        return None, f"File not found: {redact_paths(str(file_path))}"
     if file_path.suffix.lower() not in _IMPORT_EXTENSIONS:
         return (
             None,
@@ -728,9 +828,11 @@ def import_multiple_files(
 
     file_paths: list[Path] = []
     if folder_str:
-        folder_path = Path(folder_str).expanduser().resolve()
+        folder_path, scope_err = validate_path_in_allowed_dirs(folder_str)
+        if scope_err or folder_path is None:
+            return {"ok": False, "error": scope_err or "Invalid folder path."}
         if not folder_path.is_dir():
-            return {"ok": False, "error": f"Folder not found: {folder_path}"}
+            return {"ok": False, "error": f"Folder not found: {redact_paths(str(folder_path))}"}
         pat = pattern.strip() or "*.txt"
         candidates = sorted(
             (p for p in folder_path.iterdir() if p.is_file() and fnmatch.fnmatch(p.name, pat)),
@@ -968,9 +1070,12 @@ def get_column_data(
     start: int = 0,
     max_points: int = 1000,
 ) -> dict[str, Any]:
-    """Paginated reader for a worksheet column."""
+    """Paginated reader for a worksheet column, bounded by ORIGIN_MAX_ROWS / ORIGIN_MAX_CELLS."""
     start = max(0, int(start))
-    max_points = max(1, min(int(max_points), MAX_COLUMN_POINTS))
+    effective_cap = min(MAX_COLUMN_POINTS, get_max_rows(), get_max_cells())
+    requested = max(1, int(max_points))
+    bound_points = min(requested, effective_cap)
+    capped = requested > effective_cap
 
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
@@ -978,9 +1083,9 @@ def get_column_data(
         wb = wks.get_book()
         raw = wks.to_list(col)
         total = len(raw)
-        sliced = [_sanitize_json_value(v) for v in raw[start : start + max_points]]
+        sliced = [_sanitize_json_value(v) for v in raw[start : start + bound_points]]
         next_start = start + len(sliced) if start + len(sliced) < total else None
-        return {
+        payload: dict[str, Any] = {
             "ok": True,
             "book": wb.name,
             "sheet": wks.name,
@@ -991,6 +1096,9 @@ def get_column_data(
             "next_start": next_start,
             "data": sliced,
         }
+        if capped:
+            payload["capped_by_limit"] = effective_cap
+        return payload
 
     return run_serialized("get_column_data", _op_fn)
 

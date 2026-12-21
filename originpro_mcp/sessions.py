@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import get_session_dir
+from .safety import redact_paths
 
 _MAX_LOG_FILE_BYTES = 1_000_000
 _MAX_LOG_FILES = 64
@@ -64,6 +65,7 @@ def _sanitize_value(key: str, value: Any, depth: int = 0) -> Any:
         # Strip directory prefixes from obvious Windows/POSIX paths for privacy
         if ("path" in lower_key or "file" in lower_key) and ("\\" in value or "/" in value):
             value = Path(value).name or value
+        value = redact_paths(value)
         if len(value) > 500:
             return value[:480] + f"...({len(value)} chars)"
         return value
@@ -114,7 +116,7 @@ def append_tool_call_record(
     if duration_ms is not None:
         record["duration_ms"] = round(duration_ms, 2)
     if error is not None:
-        record["error"] = str(error)[:800]
+        record["error"] = redact_paths(str(error))[:800]
     if isinstance(result, dict):
         record["result_summary"] = _sanitize_value("result", result)
 

@@ -205,11 +205,22 @@ class TestPowerPointExport(unittest.TestCase):
                     places=5,
                 )
 
+                res_blocked = powerpoint.send_graphs_to_powerpoint(
+                    graphs=["Graph1"],
+                    ppt_path=str(existing),
+                    append=False,
+                    save=True,
+                )
+                self.assertFalse(res_blocked["ok"])
+                self.assertIn("overwrite", res_blocked["error"].lower())
+                fake_ppt.Presentations.Add.assert_not_called()
+
                 res_new = powerpoint.send_graphs_to_powerpoint(
                     graphs=["Graph1"],
                     ppt_path=str(existing),
                     append=False,
                     save=True,
+                    overwrite=True,
                 )
                 self.assertTrue(res_new["ok"])
                 self.assertTrue(res_new["saved"])

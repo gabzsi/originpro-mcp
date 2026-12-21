@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from . import bridge
+from .safety import redact_paths, validate_path_in_allowed_dirs
 
 MAX_POWERPOINT_GRAPHS = 30
 PP_LAYOUT_TITLE_ONLY = 11
@@ -43,6 +44,8 @@ def _repair_gen_py_cache(exc: Exception) -> None:
 
 def _dispatch_powerpoint() -> Any:
     """Connect to PowerPoint COM, repairing broken gen_py cache or falling back to dynamic dispatch."""
+    if sys.platform != "win32":
+        raise RuntimeError("Microsoft PowerPoint COM automation is only supported on Windows.")
     import win32com.client  # type: ignore[import-untyped]
     import win32com.client.dynamic  # type: ignore[import-untyped]
 
@@ -116,16 +119,31 @@ def send_graphs_to_powerpoint(
     append: bool = True,
     save: bool = True,
     visible: bool = True,
+    overwrite: bool = False,
     timeout: float | None = None,
 ) -> dict[str, Any]:
     """Export OriginPro graphs as editable OLE objects into a PowerPoint presentation."""
     clean_path = ppt_path.strip()
-    target_path = Path(clean_path) if clean_path else None
-    if target_path is not None and target_path.suffix.lower() not in {".pptx", ".ppt"}:
-        return {
-            "ok": False,
-            "error": "ppt_path must have a .pptx or .ppt extension.",
-        }
+    target_path: Path | None = None
+    if clean_path:
+        raw_target = Path(clean_path)
+        if raw_target.suffix.lower() not in {".pptx", ".ppt"}:
+            return {
+                "ok": False,
+                "error": "ppt_path must have a .pptx or .ppt extension.",
+            }
+        resolved_target, path_err = validate_path_in_allowed_dirs(clean_path)
+        if path_err or resolved_target is None:
+            return {"ok": False, "error": path_err or "Invalid ppt_path."}
+        target_path = resolved_target
+        if save and not append and not overwrite and target_path.exists():
+            return {
+                "ok": False,
+                "error": (
+                    f"Refusing to overwrite existing presentation '{target_path.name}'. "
+                    "Pass overwrite=True to replace it, append=True to add slides, or choose a new filename."
+                ),
+            }
 
     if graphs is not None:
         cleaned_graphs = [g.strip() for g in graphs if isinstance(g, str) and g.strip()]
@@ -160,7 +178,7 @@ def send_graphs_to_powerpoint(
         except Exception as exc:  # noqa: BLE001
             return {
                 "ok": False,
-                "error": (
+                "error": redact_paths(
                     f"Microsoft PowerPoint is unavailable ({exc}). "
                     "Use copy_graph_ole to copy a graph to the clipboard as an OLE object instead."
                 ),
