@@ -523,6 +523,85 @@ class TestKnowledge(unittest.TestCase):
             if thread is not None:
                 thread.join(timeout=2.0)
 
+    def test_local_knowledge_merges_bundled_curated_quirks(self) -> None:
+        import os
+        from unittest.mock import patch
+
+        from originpro_mcp import config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            local_kdir = Path(tmp)
+            manual_path, manual_sha = _write_doc(
+                local_kdir,
+                "manuals/labtalk_plot.md",
+                "# Plot Command\n\nOfficial plot reference manual.\n",
+            )
+            stale_path, stale_sha = _write_doc(
+                local_kdir,
+                "curated/labtalk_essentials.md",
+                "# Stale Guide\n\nOld local copy without newer updates.\n",
+            )
+            _ = (manual_path, stale_path)
+            local_manifest = {
+                "version": 1,
+                "documents": [
+                    {
+                        "document_id": "manual_plot",
+                        "title": "Plot Command",
+                        "collection": "manuals",
+                        "path": "manuals/labtalk_plot.md",
+                        "tags": ["plot"],
+                        "summary": "Plot manual",
+                        "sha256": manual_sha,
+                    },
+                    {
+                        "document_id": "labtalk_essentials",
+                        "title": "Stale LabTalk Essentials",
+                        "collection": "guides",
+                        "path": "curated/labtalk_essentials.md",
+                        "tags": ["labtalk"],
+                        "summary": "Stale",
+                        "sha256": stale_sha,
+                    },
+                ],
+            }
+            (local_kdir / "manifest.json").write_text(
+                json.dumps(local_manifest), encoding="utf-8"
+            )
+
+            knowledge.clear_cache()
+            with patch.dict(os.environ, {config.ORIGIN_KNOWLEDGE_DIR_ENV: str(local_kdir)}):
+                quirks_list = knowledge.list_documents(collection="quirks")
+                self.assertTrue(quirks_list["ok"])
+                self.assertGreaterEqual(quirks_list["count"], 1)
+                self.assertTrue(
+                    any(d["document_id"] == "origin_labtalk_quirks" for d in quirks_list["documents"])
+                )
+
+                hit_legend = knowledge.search_knowledge("legend", collection="quirks")
+                self.assertTrue(hit_legend["ok"])
+                self.assertGreaterEqual(hit_legend["count"], 1)
+
+                hit_mp = knowledge.search_knowledge("Master Page", collection="quirks")
+                self.assertTrue(hit_mp["ok"])
+                self.assertGreaterEqual(hit_mp["count"], 1)
+
+                # Local manual remains searchable
+                hit_manual = knowledge.search_knowledge("Plot Command", collection="manuals")
+                self.assertTrue(hit_manual["ok"])
+                self.assertGreaterEqual(hit_manual["count"], 1)
+
+                # Bundled guide takes precedence over stale local guide with same document_id
+                read_ess = knowledge.read_document("labtalk_essentials")
+                self.assertTrue(read_ess["ok"])
+                self.assertNotIn("Stale Guide", read_ess["content"])
+                self.assertIn("LabTalk", read_ess["content"])
+
+                # Bundled quirks guide reads directly
+                read_quirks = knowledge.read_document("origin_labtalk_quirks")
+                self.assertTrue(read_quirks["ok"])
+                self.assertIn("Master Page", read_quirks["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

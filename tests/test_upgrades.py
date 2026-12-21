@@ -94,8 +94,218 @@ class TestBatchedWorkflowsAndVerification(unittest.TestCase):
             halted = bridge.execute_labtalk("bad_stmt; good_stmt;", read_vars=["%H"])
         self.assertFalse(halted["ok"])
         self.assertTrue(halted["partial_execution"])
+        self.assertFalse(halted["labtalk_completed"])
         self.assertFalse(halted["verified"])
         self.assertEqual(halted["variables"]["%H"], "Book1")
+
+    def test_shared_labtalk_sentinel_detects_none_return_and_propagates_across_tools(self) -> None:
+        mock_op = MagicMock()
+        mock_op.po = True
+        mock_op.lt_float.side_effect = lambda name: 0.0 if name == "__mcp_sentinel" else 0.0
+
+        def _fake_lt_exec(script: str):
+            # Simulate Origin writing to type -gbef log file and returning None on abort
+            for line in script.splitlines():
+                if line.startswith('type -gbef "') and line.endswith('";'):
+                    log_path = line[len('type -gbef "') : -2]
+                    Path(log_path).write_text("Syntax error near bad_stmt", encoding="utf-8")
+            return None
+
+        mock_op.lt_exec.side_effect = _fake_lt_exec
+
+        mock_gp = MagicMock()
+        mock_gp.name = "Graph1"
+        mock_gp.lname = "Plot"
+        mock_gp.get_int.return_value = 0
+        mock_gp.get_str.return_value = ""
+        mock_gl = MagicMock()
+        mock_gl.plot_list.return_value = [MagicMock()]
+        mock_gl.label.return_value = MagicMock()
+        mock_gp.__iter__.return_value = iter([mock_gl])
+        mock_op.find_graph.return_value = mock_gp
+
+        p1, p2, p3, p4 = self._mock_op_ctx(mock_op)
+        with p1, p2, p3, p4:
+            lt_res = bridge.execute_labtalk("bad_stmt;")
+            plot_res = bridge.plot_and_style_graph(graph_name="Graph1", preset="acs_single")
+            cap_res = bridge.capture_graph(graph_name="Graph1")
+            notes_res = bridge.list_notes()
+
+        for res in (lt_res, plot_res, cap_res, notes_res):
+            self.assertFalse(res["ok"])
+            self.assertFalse(res["labtalk_completed"])
+            self.assertFalse(res["verified"])
+            self.assertIn("Syntax error near bad_stmt", res.get("labtalk_output", ""))
+
+        # Verify type -ge; cleanup was issued after sentinel abort
+        self.assertTrue(any(c.args[0] == "type -ge;" for c in mock_op.lt_exec.call_args_list))
+
+        # Also check import_multiple_files baseline subtraction propagates sentinel failure
+        mock_wb = MagicMock()
+        mock_wb.name = "B1"
+        mock_wks = MagicMock()
+        mock_wks.name = "S1"
+        mock_wks.cols = 2
+        mock_wks.get_book.return_value = mock_wb
+        mock_wb.__getitem__.return_value = mock_wks
+        mock_base = MagicMock()
+        mock_base.name = "_baseline_tmp"
+        mock_wb.add_sheet.return_value = mock_base
+        mock_op.find_book.return_value = mock_wb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_f = Path(tmp) / "d.csv"
+            base_f = Path(tmp) / "b.csv"
+            data_f.write_text("x,y\n1,2\n", encoding="utf-8")
+            base_f.write_text("x,y\n1,0\n", encoding="utf-8")
+            with p1, p2, p3, p4:
+                imp_res = bridge.import_multiple_files(
+                    paths=[str(data_f)], book_name="B1", baseline_path=str(base_f)
+                )
+        self.assertFalse(imp_res["ok"])
+        self.assertFalse(imp_res["labtalk_completed"])
+        self.assertFalse(imp_res["verified"])
+
+    def test_plot_and_style_preset_none_overrides_legend_frame_and_rename(self) -> None:
+        mock_op = MagicMock()
+        mock_op.po = True
+        mock_op.lt_exec.return_value = None
+        mock_op.lt_float.side_effect = lambda name: 1.0 if name == "__mcp_sentinel" else 0.0
+
+        class _StubbornLnameGraph:
+            def __init__(self) -> None:
+                self.name = "Graph1"
+                self._lname = "Old Name"
+                self.gl = None
+
+            @property
+            def lname(self) -> str:
+                return self._lname
+
+            @lname.setter
+            def lname(self, val: str) -> None:
+                self._lname = val
+
+            def get_int(self, _k: str) -> int:
+                return 0
+
+            def get_str(self, _k: str) -> str:
+                return ""
+
+            def __iter__(self):
+                return iter([self.gl])
+
+        gp = _StubbornLnameGraph()
+        mock_lgnd = MagicMock()
+        mock_lgnd.get_float.side_effect = lambda k: 2.0 if k == "dx" else 1.0
+        mock_dp = MagicMock()
+        mock_gl = MagicMock()
+        mock_gl.xlim = (0.0, 10.0)
+        mock_gl.ylim = (0.0, 5.0)
+        mock_gl.axis.side_effect = lambda _n: MagicMock(title="Ax", limits=[0.0, 10.0], scale=1)
+        mock_gl.plot_list.return_value = [mock_dp]
+        mock_gl.label.side_effect = lambda name: mock_lgnd if name == "Legend" else MagicMock()
+        gp.gl = mock_gl
+        mock_op.find_graph.return_value = gp
+
+        p1, p2, p3, p4 = self._mock_op_ctx(mock_op)
+        with p1, p2, p3, p4:
+            res_on = bridge.plot_and_style_graph(
+                graph_name="Graph1",
+                preset="none",
+                long_name="Renamed Plot",
+                legend_frame=True,
+                legend_position="bottom-left",
+                tick_direction="out",
+                line_width=2.5,
+            )
+            self.assertTrue(res_on["ok"])
+            self.assertTrue(res_on["verified"])
+            self.assertTrue(res_on["labtalk_completed"])
+            self.assertEqual(res_on["long_name"], "Renamed Plot")
+            self.assertEqual(gp.lname, "Renamed Plot")
+            mock_dp.set_float.assert_called_with("line.width", 2.5)
+            mock_lgnd.set_int.assert_any_call("background", 1)
+            mock_gl.set_int.assert_any_call("x.ticks", 2)
+            mock_gl.set_int.assert_any_call("y.ticks", 2)
+
+            lt_on = "\n".join(str(c.args[0]) for c in mock_op.lt_exec.call_args_list)
+            self.assertIn("legend.background = 1;", lt_on)
+            self.assertNotIn("legend.showframe", lt_on)
+            self.assertIn("layer.x.ticks = 2;", lt_on)
+
+            mock_op.lt_exec.reset_mock()
+            res_off = bridge.plot_and_style_graph(
+                graph_name="Graph1",
+                preset="none",
+                legend_frame=False,
+            )
+            self.assertTrue(res_off["ok"])
+            lt_off = "\n".join(str(c.args[0]) for c in mock_op.lt_exec.call_args_list)
+            self.assertIn("legend.background = 0;", lt_off)
+            self.assertNotIn("legend.showframe", lt_off)
+
+            # Missing legend object must report verified=False when legend styling was requested
+            mock_gl.label.side_effect = lambda _name: None
+            res_missing = bridge.plot_and_style_graph(
+                graph_name="Graph1",
+                preset="none",
+                legend_position="top-right",
+            )
+            self.assertTrue(res_missing["ok"])
+            self.assertFalse(res_missing["verified"])
+            self.assertTrue(any("Legend" in m for m in res_missing.get("mismatches", [])))
+
+    def test_fit_curve_origin2025_chi_square_and_n_points_parsing(self) -> None:
+        mock_op = MagicMock()
+        mock_op.po = True
+        mock_wb = MagicMock()
+        mock_wb.name = "Book1"
+        mock_wks = MagicMock()
+        mock_wks.name = "Sheet1"
+        mock_wks.get_book.return_value = mock_wb
+        mock_op.find_sheet.return_value = mock_wks
+
+        mock_nl = MagicMock()
+        mock_op.NLFit.return_value = mock_nl
+        p1, p2, p3, p4 = self._mock_op_ctx(mock_op)
+
+        with p1, p2, p3, p4:
+            # Case 1: flat OriginPro 2025 keys (chisqr, ssr, dof, pts)
+            mock_nl.result.return_value = {
+                "y0": 1.0, "e_y0": 0.1,
+                "xc": 5.0, "e_xc": 0.2,
+                "w": 1.5, "e_w": 0.1,
+                "A": 10.0, "e_A": 0.5,
+                "chisqr": 0.25, "ssr": 4.0, "dof": 16.0, "pts": 20.0, "cod": 0.999, "fitstatus": 100,
+            }
+            r1 = bridge.fit_curve(model="Gauss")
+            self.assertEqual(r1["reduced_chi_square"], 0.25)
+            self.assertEqual(r1["chi_square"], 4.0)
+            self.assertEqual(r1["n_points"], 20)
+            self.assertEqual(r1["dof"], 16)
+
+            # Case 2: explicit chisq and reduced_chisq and npts
+            mock_nl.result.return_value = {
+                "y0": 1.0, "e_y0": 0.1,
+                "chisq": 9.0, "reduced_chisq": 0.5, "npts": 19, "dof": 18, "fitstatus": 100,
+            }
+            r2 = bridge.fit_curve(model="Gauss")
+            self.assertEqual(r2["chi_square"], 9.0)
+            self.assertEqual(r2["reduced_chi_square"], 0.5)
+            self.assertEqual(r2["n_points"], 19)
+
+            # Case 3: missing npts/pts/N falls back to dof + n_free_params (respecting fixed params)
+            mock_nl.result.return_value = {
+                "y0": 0.0, "e_y0": 0.0, "f_y0": 1,
+                "xc": 5.0, "e_xc": 0.2, "f_xc": 0,
+                "w": 1.5, "e_w": 0.1, "f_w": 0,
+                "A": 10.0, "e_A": 0.5, "f_A": 0,
+                "chisqr": 0.2, "dof": 47.0, "fitstatus": 100,
+            }
+            r3 = bridge.fit_curve(model="Gauss")
+            self.assertEqual(r3["n_points"], 50)  # 47 dof + 3 free params (y0 fixed)
+            self.assertAlmostEqual(r3["chi_square"], 9.4, places=6)
 
     def test_plot_and_style_graph_batches_single_lt_exec_and_verifies_axes(self) -> None:
         mock_op = MagicMock()

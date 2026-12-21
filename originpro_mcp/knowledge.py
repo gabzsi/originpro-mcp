@@ -22,7 +22,7 @@ import threading
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from .config import get_knowledge_dir
+from .config import get_bundled_knowledge_dir, get_knowledge_dir, repo_root
 
 _TOKEN_RE = re.compile(r"[a-z0-9_]{2,}")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
@@ -76,14 +76,24 @@ class _KnowledgeIndex:
         manifest_path: Path,
         manifest_sig: tuple[int, int],
         manifest: dict[str, Any],
+        entry_roots: tuple[Path, ...] | None = None,
+        bundled_dir: Path | None = None,
+        bundled_manifest_sig: tuple[int, int] | None = None,
     ) -> None:
         self.base_dir = base_dir
         self.manifest_path = manifest_path
         self.manifest_sig = manifest_sig
         self.manifest = manifest
-        self.entries: tuple[dict[str, Any], ...] = tuple(
+        self.bundled_dir = bundled_dir
+        self.bundled_manifest_sig = bundled_manifest_sig
+        raw_entries = [
             entry for entry in manifest.get("documents", []) if isinstance(entry, dict)
-        )
+        ]
+        self.entries: tuple[dict[str, Any], ...] = tuple(raw_entries)
+        if entry_roots is not None:
+            self.entry_roots: tuple[Path, ...] = entry_roots
+        else:
+            self.entry_roots = tuple(base_dir for _ in self.entries)
         self.by_id: dict[str, dict[str, Any]] = {}
         self.idx_by_id: dict[str, int] = {}
         for idx, entry in enumerate(self.entries):
@@ -243,7 +253,77 @@ def load_manifest(knowledge_dir: Path | None = None) -> tuple[dict[str, Any] | N
     return data, None
 
 
-def _get_index(knowledge_dir: Path | None = None) -> tuple[_KnowledgeIndex | None, str | None]:
+def _should_merge_bundled(
+    knowledge_dir: Path | None,
+    base_dir: Path,
+    include_bundled: bool | None,
+) -> Path | None:
+    bundled_dir = get_bundled_knowledge_dir().resolve()
+    if base_dir == bundled_dir or not (bundled_dir / "manifest.json").is_file():
+        return None
+    if include_bundled is True:
+        return bundled_dir
+    if include_bundled is False:
+        return None
+    if knowledge_dir is None:
+        return bundled_dir
+    if base_dir == (repo_root() / ".local" / "knowledge").resolve():
+        return bundled_dir
+    return None
+
+
+def _merge_manifests(
+    local_manifest: dict[str, Any],
+    local_dir: Path,
+    bundled_manifest: dict[str, Any],
+    bundled_dir: Path,
+) -> tuple[dict[str, Any], tuple[Path, ...]]:
+    """Merge local manifest with bundled curated guides (bundled guides take precedence)."""
+    bundled_docs: dict[str, dict[str, Any]] = {}
+    for raw_entry in bundled_manifest.get("documents", []):
+        if not isinstance(raw_entry, dict):
+            continue
+        doc_id = _entry_doc_id(raw_entry)
+        if not doc_id:
+            continue
+        entry = dict(raw_entry)
+        if "knowledge_tier" not in entry:
+            entry["knowledge_tier"] = "core-reference"
+        if "knowledge_category" not in entry:
+            entry["knowledge_category"] = "project-guide"
+        bundled_docs[doc_id] = entry
+
+    merged_docs: list[dict[str, Any]] = []
+    entry_roots: list[Path] = []
+    seen_bundled: set[str] = set()
+
+    for raw_entry in local_manifest.get("documents", []):
+        if not isinstance(raw_entry, dict):
+            continue
+        doc_id = _entry_doc_id(raw_entry)
+        if doc_id and doc_id in bundled_docs:
+            merged_docs.append(bundled_docs[doc_id])
+            entry_roots.append(bundled_dir)
+            seen_bundled.add(doc_id)
+        else:
+            merged_docs.append(raw_entry)
+            entry_roots.append(local_dir)
+
+    for doc_id, entry in bundled_docs.items():
+        if doc_id not in seen_bundled:
+            merged_docs.append(entry)
+            entry_roots.append(bundled_dir)
+
+    merged_manifest = dict(local_manifest)
+    merged_manifest["documents"] = merged_docs
+    return merged_manifest, tuple(entry_roots)
+
+
+def _get_index(
+    knowledge_dir: Path | None = None,
+    *,
+    include_bundled: bool | None = None,
+) -> tuple[_KnowledgeIndex | None, str | None]:
     base_dir = (knowledge_dir or get_knowledge_dir()).resolve()
     manifest_path = base_dir / "manifest.json"
     try:
@@ -254,9 +334,26 @@ def _get_index(knowledge_dir: Path | None = None) -> tuple[_KnowledgeIndex | Non
     except OSError:
         return None, f"Knowledge manifest not found at {manifest_path}"
 
+    bundled_dir = _should_merge_bundled(knowledge_dir, base_dir, include_bundled)
+    bundled_sig: tuple[int, int] | None = None
+    if bundled_dir is not None:
+        try:
+            bst = os.stat(bundled_dir / "manifest.json")
+            if stat.S_ISREG(bst.st_mode):
+                bundled_sig = (bst.st_mtime_ns, bst.st_size)
+            else:
+                bundled_dir = None
+        except OSError:
+            bundled_dir = None
+
     with _CACHE_LOCK:
         cached = _INDEX_CACHE.get(base_dir)
-        if cached is not None and cached.manifest_sig == manifest_sig:
+        if (
+            cached is not None
+            and cached.manifest_sig == manifest_sig
+            and cached.bundled_dir == bundled_dir
+            and cached.bundled_manifest_sig == bundled_sig
+        ):
             _INDEX_CACHE.move_to_end(base_dir)
             return cached, None
 
@@ -264,11 +361,22 @@ def _get_index(knowledge_dir: Path | None = None) -> tuple[_KnowledgeIndex | Non
     if err or manifest is None:
         return None, err or "manifest unavailable"
 
+    entry_roots: tuple[Path, ...] | None = None
+    if bundled_dir is not None:
+        bundled_manifest, b_err = load_manifest(bundled_dir)
+        if not b_err and bundled_manifest is not None:
+            manifest, entry_roots = _merge_manifests(
+                manifest, base_dir, bundled_manifest, bundled_dir
+            )
+
     index = _KnowledgeIndex(
         base_dir=base_dir,
         manifest_path=manifest_path,
         manifest_sig=manifest_sig,
         manifest=manifest,
+        entry_roots=entry_roots,
+        bundled_dir=bundled_dir,
+        bundled_manifest_sig=bundled_sig,
     )
     with _CACHE_LOCK:
         _INDEX_CACHE[base_dir] = index
@@ -361,7 +469,8 @@ def _load_verified_doc(
     entry: dict[str, Any],
 ) -> tuple[_CachedDoc | None, str | None]:
     rel_path = str(entry.get("path", ""))
-    doc_path = _safe_resolve(index.base_dir, rel_path)
+    doc_root = index.entry_roots[idx] if idx < len(index.entry_roots) else index.base_dir
+    doc_path = _safe_resolve(doc_root, rel_path)
     if doc_path is None:
         return None, f"Document file missing for '{_entry_doc_id(entry)}'."
     try:
@@ -493,8 +602,9 @@ def list_documents(
     collection: str | None = None,
     knowledge_dir: Path | None = None,
     tier: str | None = None,
+    include_bundled: bool | None = None,
 ) -> dict[str, Any]:
-    index, err = _get_index(knowledge_dir)
+    index, err = _get_index(knowledge_dir, include_bundled=include_bundled)
     if err or index is None:
         return {"ok": False, "error": err or "manifest unavailable"}
 
@@ -536,13 +646,14 @@ def search_knowledge(
     limit: int = 8,
     knowledge_dir: Path | None = None,
     tier: str | None = None,
+    include_bundled: bool | None = None,
 ) -> dict[str, Any]:
     """Deterministic heading-aware search across manifest Markdown documents."""
     clean_query = (query or "").strip()
     if not clean_query:
         return {"ok": False, "error": "query must be non-empty."}
 
-    index, err = _get_index(knowledge_dir)
+    index, err = _get_index(knowledge_dir, include_bundled=include_bundled)
     if err or index is None:
         return {"ok": False, "error": err or "manifest unavailable"}
 
@@ -768,9 +879,10 @@ def read_document(
     offset: int = 0,
     max_chars: int = _DEFAULT_MAX_CHARS,
     knowledge_dir: Path | None = None,
+    include_bundled: bool | None = None,
 ) -> dict[str, Any]:
     """Read a character-bounded slice of a manifest-verified Markdown document."""
-    index, err = _get_index(knowledge_dir)
+    index, err = _get_index(knowledge_dir, include_bundled=include_bundled)
     if err or index is None:
         return {"ok": False, "error": err or "manifest unavailable"}
 
@@ -809,7 +921,11 @@ def read_document(
     return result
 
 
-def start_background_warmup(knowledge_dir: Path | None = None) -> bool:
+def start_background_warmup(
+    knowledge_dir: Path | None = None,
+    *,
+    include_bundled: bool | None = None,
+) -> bool:
     """Spawn a daemon thread to warm up the knowledge index and postings."""
     try:
         base_dir = (knowledge_dir or get_knowledge_dir()).resolve()
@@ -828,7 +944,7 @@ def start_background_warmup(knowledge_dir: Path | None = None) -> bool:
 
         def _worker() -> None:
             try:
-                index, err = _get_index(base_dir)
+                index, err = _get_index(base_dir, include_bundled=include_bundled)
                 if err is None and index is not None:
                     _ensure_postings(index)
             except Exception:

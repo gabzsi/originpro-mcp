@@ -14,6 +14,7 @@ import atexit
 import base64
 import csv
 import fnmatch
+import gc
 import math
 import os
 import platform
@@ -25,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -115,6 +117,7 @@ def _get_originpro() -> Any:
     _ORIGINPRO_IMPORT_ERROR = None
     return _op
 
+MAX_LABTALK_LOG_CHARS = 4000
 _SAFE_XF_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SAFE_VAR_NAME_RE = re.compile(r"^[A-Za-z_%@][A-Za-z0-9_.%@$]*$")
 _RANGE_EXPR_RE = re.compile(r"^\[[^\[\];\r\n]+\][^\[\];\r\n]*![^;\r\n\"']+$")
@@ -184,8 +187,16 @@ class _ComWorker:
                 try:
                     result_box["value"] = fn()
                 except BaseException as exc:  # noqa: BLE001
+                    if exc.__traceback__ is not None:
+                        try:
+                            traceback.clear_frames(exc.__traceback__)
+                        except Exception:
+                            pass
+                        exc.__traceback__ = None
                     error_box.append(exc)
                 finally:
+                    if COM_IDLE_DETACH_SECONDS <= 0:
+                        _detach_origin_locked_sta()
                     finished_event.set()
 
     def submit(
@@ -286,6 +297,7 @@ def _detach_origin_locked_sta() -> None:
     """Release OriginPro COM proxy on the STA worker thread so Origin can close cleanly."""
     global _attached_pid
     try:
+        gc.collect()
         op = None if _op is _UNSET else _op
         if op is not None and bool(op.po):
             op.detach()
@@ -293,6 +305,7 @@ def _detach_origin_locked_sta() -> None:
         pass
     finally:
         _attached_pid = None
+        gc.collect()
 
 
 def _shutdown_detach() -> None:
@@ -698,6 +711,117 @@ def _graph_uses_master_page(op: Any, gp: Any) -> bool:
     return False
 
 
+def _exec_labtalk_checked(
+    op: Any,
+    script: str,
+    *,
+    verify_completion: bool = True,
+    capture_log: bool = True,
+    target: Any | None = None,
+) -> dict[str, Any]:
+    """Execute LabTalk with sentinel completion check and optional type -gbef log capture."""
+    stripped = (script or "").strip()
+    executor = target if target is not None else op
+    if not verify_completion:
+        raw_ok = executor.lt_exec(stripped)
+        exec_ok = raw_ok is not False
+        return {
+            "ok": exec_ok,
+            "exec_ok": exec_ok,
+            "labtalk_completed": exec_ok,
+            "verified": None,
+            "error": None if exec_ok else "OriginPro reported LabTalk execution failure.",
+        }
+
+    body = stripped if stripped.endswith((";", "}")) else f"{stripped};"
+    captured_log = ""
+    tmpdir_obj: tempfile.TemporaryDirectory[str] | None = None
+    log_path: Path | None = None
+    try:
+        if capture_log:
+            tmpdir_obj = tempfile.TemporaryDirectory(prefix="originpro_mcp_lt_")
+            log_path = Path(tmpdir_obj.name) / "lt_out.log"
+            posix_log = log_path.as_posix().replace('"', '""')
+            wrapped = (
+                "int __mcp_sentinel = 0;\n"
+                f'type -gbef "{posix_log}";\n'
+                f"{body}\n"
+                "type -ge;\n"
+                "__mcp_sentinel = 1;"
+            )
+        else:
+            wrapped = f"int __mcp_sentinel = 0;\n{body}\n__mcp_sentinel = 1;"
+
+        raw_ok = executor.lt_exec(wrapped)
+        exec_ok = raw_ok is not False
+        sentinel_raw = op.lt_float("__mcp_sentinel")
+        if isinstance(sentinel_raw, (int, float)) and not isinstance(sentinel_raw, bool):
+            sentinel_val = _sanitize_json_value(sentinel_raw)
+            sentinel_ok = sentinel_val == 1 or sentinel_val == 1.0
+        elif sentinel_raw is None:
+            sentinel_ok = False
+        else:
+            sentinel_ok = exec_ok
+
+        if log_path is not None and not sentinel_ok:
+            try:
+                op.lt_exec("type -ge;")
+            except Exception:
+                pass
+
+        if log_path is not None and log_path.is_file():
+            try:
+                raw_text = log_path.read_text(encoding="utf-8", errors="replace").strip()
+                if raw_text:
+                    if len(raw_text) > MAX_LABTALK_LOG_CHARS:
+                        raw_text = raw_text[:MAX_LABTALK_LOG_CHARS] + "\n...[truncated]"
+                    captured_log = redact_paths(raw_text)
+            except OSError:
+                pass
+    finally:
+        if tmpdir_obj is not None:
+            try:
+                tmpdir_obj.cleanup()
+            except OSError:
+                pass
+
+    labtalk_completed = bool(exec_ok and sentinel_ok)
+    error_msg: str | None = None
+    if not exec_ok:
+        error_msg = "OriginPro reported LabTalk execution failure."
+    elif not sentinel_ok:
+        error_msg = (
+            "LabTalk script halted before completion sentinel "
+            "(likely a rejected or syntax-invalid statement)."
+        )
+        if captured_log:
+            error_msg = f"{error_msg} Output: {captured_log}"
+
+    out: dict[str, Any] = {
+        "ok": labtalk_completed,
+        "exec_ok": exec_ok,
+        "labtalk_completed": labtalk_completed,
+        "verified": labtalk_completed,
+        "error": error_msg,
+    }
+    if captured_log:
+        out["labtalk_output"] = captured_log
+    return out
+
+
+def _labtalk_failure_payload(lt_res: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "ok": False,
+        "labtalk_completed": False,
+        "verified": False,
+        "error": lt_res.get("error") or "LabTalk script halted before completion sentinel.",
+    }
+    if lt_res.get("labtalk_output"):
+        payload["labtalk_output"] = lt_res["labtalk_output"]
+    payload.update(extra)
+    return payload
+
+
 def execute_labtalk(
     script: str,
     timeout: float | None = None,
@@ -734,20 +858,7 @@ def execute_labtalk(
 
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
-        stripped = script.strip()
-        if verify_completion:
-            body = stripped if stripped.endswith((";", "}")) else f"{stripped};"
-            wrapped = f"int __mcp_sentinel = 0;\n{body}\n__mcp_sentinel = 1;"
-            ok = bool(op.lt_exec(wrapped))
-            sentinel_raw = op.lt_float("__mcp_sentinel")
-            if isinstance(sentinel_raw, (int, float)) and not isinstance(sentinel_raw, bool):
-                sentinel_val = _sanitize_json_value(sentinel_raw)
-                sentinel_ok = sentinel_val == 1 or sentinel_val == 1.0
-            else:
-                sentinel_ok = ok
-        else:
-            ok = bool(op.lt_exec(script))
-            sentinel_ok = ok
+        lt_res = _exec_labtalk_checked(op, script, verify_completion=verify_completion)
 
         vars_out: dict[str, Any] = {}
         for cv in clean_vars:
@@ -756,21 +867,17 @@ def execute_labtalk(
             else:
                 vars_out[cv] = _sanitize_json_value(op.lt_float(cv))
 
-        final_ok = ok and sentinel_ok
         payload: dict[str, Any] = {
-            "ok": final_ok,
+            "ok": bool(lt_res["ok"]),
             "executed": True,
-            "verified": sentinel_ok if verify_completion else None,
-            "error": None,
+            "labtalk_completed": bool(lt_res["labtalk_completed"]),
+            "verified": lt_res["verified"],
+            "error": lt_res["error"],
         }
-        if not ok:
-            payload["error"] = "OriginPro reported LabTalk execution failure."
-        elif verify_completion and not sentinel_ok:
+        if lt_res.get("labtalk_output"):
+            payload["labtalk_output"] = lt_res["labtalk_output"]
+        if verify_completion and lt_res["exec_ok"] and not lt_res["labtalk_completed"]:
             payload["partial_execution"] = True
-            payload["error"] = (
-                "LabTalk script halted before completion sentinel "
-                "(likely a rejected or syntax-invalid statement)."
-            )
         if clean_vars:
             payload["variables"] = vars_out
         if preflight_warning:
@@ -909,6 +1016,17 @@ def save_project(
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
         ok = bool(op.save(target))
+        ecs_error: str | None = None
+        if ok:
+            try:
+                ecs_raw = op.lt_float("@ECS")
+                if isinstance(ecs_raw, (int, float)) and not isinstance(ecs_raw, bool):
+                    ecs_val = _sanitize_json_value(ecs_raw)
+                    if ecs_val is not None and ecs_val != 0:
+                        ok = False
+                        ecs_error = f"OriginPro reported save error code @ECS={ecs_val}."
+            except Exception:
+                pass
         current = op.get_lt_str("%X") + op.get_lt_str("%G")
         saved_raw = target or current
         verified: bool | None = None
@@ -919,13 +1037,24 @@ def save_project(
                 if out_file.is_file():
                     file_size = int(out_file.stat().st_size)
                     verified = file_size > 0
+                elif target_path is not None:
+                    verified = False
             except OSError:
                 verified = False
+        if ok and target_path is not None and verified is False:
+            ok = False
+        err_msg: str | None = None
+        if not ok:
+            err_msg = ecs_error or (
+                f"Saved project file missing or empty at '{target_path.name}'."
+                if target_path is not None and verified is False
+                else "OriginPro failed to save the project."
+            )
         payload: dict[str, Any] = {
             "ok": ok,
             "saved_path": redact_paths(saved_raw),
             "verified": verified,
-            "error": None if ok else "OriginPro failed to save the project.",
+            "error": err_msg,
         }
         if file_size is not None:
             payload["file_size_bytes"] = file_size
@@ -1012,11 +1141,21 @@ def import_delimited_text(
             wb = wks.get_book()
 
         wks.from_file(str(file_path), keep_DC=bool(keep_dc))
+        lt_completed: bool | None = None
         if dtype_norm == "float":
-            wks.lt_exec(
-                "loop(ii, 1, wks.ncols) { if(wks.col$(ii).format == 1) wks.col$(ii).numerictype = 2; }"
+            lt_res = _exec_labtalk_checked(
+                op,
+                "loop(ii, 1, wks.ncols) { if(wks.col$(ii).format == 1) wks.col$(ii).numerictype = 2; }",
+                target=wks,
             )
-        return {
+            if not lt_res["labtalk_completed"]:
+                return _labtalk_failure_payload(
+                    lt_res,
+                    book=wb.name,
+                    sheet=wks.name,
+                )
+            lt_completed = True
+        payload: dict[str, Any] = {
             "ok": True,
             "book": wb.name,
             "book_long_name": wb.lname,
@@ -1027,8 +1166,171 @@ def import_delimited_text(
             "keep_dc": bool(keep_dc),
             "source_file": str(file_path),
         }
+        if lt_completed is not None:
+            payload["labtalk_completed"] = lt_completed
+        return payload
 
     return run_serialized("import_delimited_text", _op_fn, timeout=timeout or 60.0)
+
+
+def _prepare_multi_import(
+    paths: list[str] | None = None,
+    folder: str = "",
+    pattern: str = "*.txt",
+    baseline_path: str = "",
+    dtype: str = "double",
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Validate inputs for multi-file import; returns ``(plan, error_payload)``."""
+    dtype_norm, dtype_err = _normalize_import_dtype(dtype)
+    if dtype_err or dtype_norm is None:
+        return None, {"ok": False, "error": dtype_err or "Invalid dtype."}
+
+    raw_paths = list(paths or [])
+    folder_str = folder.strip()
+    if raw_paths and folder_str:
+        return None, {"ok": False, "error": "Specify either paths or folder, not both."}
+    if not raw_paths and not folder_str:
+        return None, {"ok": False, "error": "Provide either non-empty paths or a folder path."}
+
+    base_file: Path | None = None
+    if baseline_path.strip():
+        base_file, base_err = _validate_import_file(baseline_path)
+        if base_err or base_file is None:
+            return None, {"ok": False, "error": base_err or f"Invalid baseline path: {baseline_path}"}
+
+    file_paths: list[Path] = []
+    if folder_str:
+        folder_path, scope_err = validate_path_in_allowed_dirs(folder_str)
+        if scope_err or folder_path is None:
+            return None, {"ok": False, "error": scope_err or "Invalid folder path."}
+        if not folder_path.is_dir():
+            return None, {"ok": False, "error": f"Folder not found: {redact_paths(str(folder_path))}"}
+        pat = pattern.strip() or "*.txt"
+        candidates = sorted(
+            (p for p in folder_path.iterdir() if p.is_file() and fnmatch.fnmatch(p.name, pat)),
+            key=_natural_sort_key,
+        )
+        if base_file is not None:
+            candidates = [p for p in candidates if p.resolve() != base_file]
+        if not candidates:
+            return None, {"ok": False, "error": f"No files matching '{pat}' found in {folder_path}"}
+        for cand in candidates:
+            fp, err = _validate_import_file(str(cand))
+            if err or fp is None:
+                return None, {"ok": False, "error": err or f"Invalid import path: {cand}"}
+            file_paths.append(fp)
+    else:
+        for raw in raw_paths:
+            fp, err = _validate_import_file(raw)
+            if err or fp is None:
+                return None, {"ok": False, "error": err or f"Invalid import path: {raw}"}
+            file_paths.append(fp)
+
+    return {
+        "dtype_norm": dtype_norm,
+        "base_file": base_file,
+        "file_paths": file_paths,
+    }, None
+
+
+def _import_multiple_files_in_op(
+    op: Any,
+    *,
+    file_paths: list[Path],
+    base_file: Path | None,
+    dtype_norm: str,
+    book_name: str = "",
+    shared_x: bool = True,
+    keep_dc: bool = False,
+) -> dict[str, Any]:
+    """Execute multi-file import on an already-attached ``op`` handle."""
+    if book_name:
+        wb = op.find_book("w", book_name)
+        if wb is None:
+            wb = op.new_book("w", book_name)
+        wks = wb[0]
+    else:
+        wks = op.new_sheet("w")
+        wb = wks.get_book()
+
+    wks.from_file(str(file_paths[0]), keep_DC=bool(keep_dc))
+    wks.set_label(1, file_paths[0].stem, "L")
+    y_col_indices = [1]
+
+    for idx, fp in enumerate(file_paths[1:], start=1):
+        tmp_wks = wb.add_sheet(f"_tmp_import_{idx}")
+        try:
+            tmp_wks.from_file(str(fp), keep_DC=False)
+            target_col = int(wks.cols)
+            if shared_x:
+                wks.cols = target_col + 1
+                wks.from_list(target_col, tmp_wks.to_list(1), lname=fp.stem, axis="Y")
+                y_col_indices.append(target_col)
+            else:
+                wks.cols = target_col + 2
+                wks.from_list(target_col, tmp_wks.to_list(0), lname=f"{fp.stem}_X", axis="X")
+                wks.from_list(target_col + 1, tmp_wks.to_list(1), lname=fp.stem, axis="Y")
+                y_col_indices.append(target_col + 1)
+        finally:
+            tmp_wks.destroy()
+
+    lt_used = False
+    if base_file is not None:
+        base_wks = wb.add_sheet("_baseline_tmp")
+        try:
+            base_wks.from_file(str(base_file), keep_DC=False)
+            for col_idx in y_col_indices:
+                col_1based = col_idx + 1
+                lt_used = True
+                lt_res = _exec_labtalk_checked(
+                    op,
+                    f'range _r_tgt = [{wb.name}]"{wks.name}"!{col_1based}; '
+                    f'range _r_base = [{wb.name}]"{base_wks.name}"!2; '
+                    "_r_tgt -= _r_base;",
+                )
+                if not lt_res["labtalk_completed"]:
+                    return _labtalk_failure_payload(
+                        lt_res,
+                        book=wb.name,
+                        sheet=wks.name,
+                    )
+        finally:
+            base_wks.destroy()
+
+    if dtype_norm == "float":
+        for col_idx in y_col_indices:
+            col_1based = col_idx + 1
+            lt_used = True
+            lt_res = _exec_labtalk_checked(
+                op,
+                f"wks.col{col_1based}.numerictype = 2;",
+                target=wks,
+            )
+            if not lt_res["labtalk_completed"]:
+                return _labtalk_failure_payload(
+                    lt_res,
+                    book=wb.name,
+                    sheet=wks.name,
+                )
+
+    payload: dict[str, Any] = {
+        "ok": True,
+        "book": wb.name,
+        "book_long_name": wb.lname,
+        "sheet": wks.name,
+        "rows": int(wks.rows),
+        "cols": int(wks.cols),
+        "files_imported": [str(fp) for fp in file_paths],
+        "file_stems": [fp.stem for fp in file_paths],
+        "shared_x": bool(shared_x),
+        "dtype": dtype_norm,
+        "keep_dc": bool(keep_dc),
+        "baseline_subtracted": bool(base_file),
+        "baseline_file": str(base_file) if base_file else None,
+    }
+    if lt_used:
+        payload["labtalk_completed"] = True
+    return payload
 
 
 def import_multiple_files(
@@ -1043,117 +1345,27 @@ def import_multiple_files(
     timeout: float | None = None,
 ) -> dict[str, Any]:
     """Import multiple delimited text files into one Origin workbook with optional baseline subtraction."""
-    dtype_norm, dtype_err = _normalize_import_dtype(dtype)
-    if dtype_err or dtype_norm is None:
-        return {"ok": False, "error": dtype_err or "Invalid dtype."}
-
-    raw_paths = list(paths or [])
-    folder_str = folder.strip()
-    if raw_paths and folder_str:
-        return {"ok": False, "error": "Specify either paths or folder, not both."}
-    if not raw_paths and not folder_str:
-        return {"ok": False, "error": "Provide either non-empty paths or a folder path."}
-
-    base_file: Path | None = None
-    if baseline_path.strip():
-        base_file, base_err = _validate_import_file(baseline_path)
-        if base_err or base_file is None:
-            return {"ok": False, "error": base_err or f"Invalid baseline path: {baseline_path}"}
-
-    file_paths: list[Path] = []
-    if folder_str:
-        folder_path, scope_err = validate_path_in_allowed_dirs(folder_str)
-        if scope_err or folder_path is None:
-            return {"ok": False, "error": scope_err or "Invalid folder path."}
-        if not folder_path.is_dir():
-            return {"ok": False, "error": f"Folder not found: {redact_paths(str(folder_path))}"}
-        pat = pattern.strip() or "*.txt"
-        candidates = sorted(
-            (p for p in folder_path.iterdir() if p.is_file() and fnmatch.fnmatch(p.name, pat)),
-            key=_natural_sort_key,
-        )
-        if base_file is not None:
-            candidates = [p for p in candidates if p.resolve() != base_file]
-        if not candidates:
-            return {"ok": False, "error": f"No files matching '{pat}' found in {folder_path}"}
-        for cand in candidates:
-            fp, err = _validate_import_file(str(cand))
-            if err or fp is None:
-                return {"ok": False, "error": err or f"Invalid import path: {cand}"}
-            file_paths.append(fp)
-    else:
-        for raw in raw_paths:
-            fp, err = _validate_import_file(raw)
-            if err or fp is None:
-                return {"ok": False, "error": err or f"Invalid import path: {raw}"}
-            file_paths.append(fp)
+    plan, plan_err = _prepare_multi_import(
+        paths=paths,
+        folder=folder,
+        pattern=pattern,
+        baseline_path=baseline_path,
+        dtype=dtype,
+    )
+    if plan_err or plan is None:
+        return plan_err or {"ok": False, "error": "Invalid import parameters."}
 
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
-        if book_name:
-            wb = op.find_book("w", book_name)
-            if wb is None:
-                wb = op.new_book("w", book_name)
-            wks = wb[0]
-        else:
-            wks = op.new_sheet("w")
-            wb = wks.get_book()
-
-        wks.from_file(str(file_paths[0]), keep_DC=bool(keep_dc))
-        wks.set_label(1, file_paths[0].stem, "L")
-        y_col_indices = [1]
-
-        for idx, fp in enumerate(file_paths[1:], start=1):
-            tmp_wks = wb.add_sheet(f"_tmp_import_{idx}")
-            try:
-                tmp_wks.from_file(str(fp), keep_DC=False)
-                target_col = int(wks.cols)
-                if shared_x:
-                    wks.cols = target_col + 1
-                    wks.from_list(target_col, tmp_wks.to_list(1), lname=fp.stem, axis="Y")
-                    y_col_indices.append(target_col)
-                else:
-                    wks.cols = target_col + 2
-                    wks.from_list(target_col, tmp_wks.to_list(0), lname=f"{fp.stem}_X", axis="X")
-                    wks.from_list(target_col + 1, tmp_wks.to_list(1), lname=fp.stem, axis="Y")
-                    y_col_indices.append(target_col + 1)
-            finally:
-                tmp_wks.destroy()
-
-        if base_file is not None:
-            base_wks = wb.add_sheet("_baseline_tmp")
-            try:
-                base_wks.from_file(str(base_file), keep_DC=False)
-                for col_idx in y_col_indices:
-                    col_1based = col_idx + 1
-                    op.lt_exec(
-                        f'range _r_tgt = [{wb.name}]"{wks.name}"!{col_1based}; '
-                        f'range _r_base = [{wb.name}]"{base_wks.name}"!2; '
-                        "_r_tgt -= _r_base;"
-                    )
-            finally:
-                base_wks.destroy()
-
-        if dtype_norm == "float":
-            for col_idx in y_col_indices:
-                col_1based = col_idx + 1
-                wks.lt_exec(f"wks.col{col_1based}.numerictype = 2;")
-
-        return {
-            "ok": True,
-            "book": wb.name,
-            "book_long_name": wb.lname,
-            "sheet": wks.name,
-            "rows": int(wks.rows),
-            "cols": int(wks.cols),
-            "files_imported": [str(fp) for fp in file_paths],
-            "file_stems": [fp.stem for fp in file_paths],
-            "shared_x": bool(shared_x),
-            "dtype": dtype_norm,
-            "keep_dc": bool(keep_dc),
-            "baseline_subtracted": bool(base_file),
-            "baseline_file": str(base_file) if base_file else None,
-        }
+        return _import_multiple_files_in_op(
+            op,
+            file_paths=plan["file_paths"],
+            base_file=plan["base_file"],
+            dtype_norm=plan["dtype_norm"],
+            book_name=book_name,
+            shared_x=shared_x,
+            keep_dc=keep_dc,
+        )
 
     return run_serialized("import_multiple_files", _op_fn, timeout=timeout or 90.0)
 
@@ -1751,15 +1963,15 @@ def capture_graph(
         elif graph_name:
             # Support Layout windows via LabTalk win -a when not found as a Graph page
             escaped_win = graph_name.replace('"', '""')
-            lt_ok = op.lt_exec(f'win -a "{escaped_win}";')
-            if lt_ok is not True:
-                raise ValueError(f"Graph or layout window '{graph_name}' not found.")
+            lt_res = _exec_labtalk_checked(op, f'win -a "{escaped_win}";')
+            if not lt_res["labtalk_completed"]:
+                return _labtalk_failure_payload(lt_res, graph=graph_name)
             window_name = graph_name
             is_layout = True
         else:
             raise ValueError("No active graph found.")
 
-        def _export_to(target_file: Path) -> Path:
+        def _export_to(target_file: Path) -> tuple[Path | None, dict[str, Any] | None]:
             out_dir = target_file.parent
             out_dir.mkdir(parents=True, exist_ok=True)
             stem = target_file.stem
@@ -1777,23 +1989,25 @@ def capture_graph(
                 f'tr.Margin:=tight tr.SpeedMode:={speed_flag} tr.AntiAlias:={aa_flag};'
             )
             used_expgraph = False
-            try:
-                ok = op.lt_exec(cmd)
-                if ok is True and target_file.is_file() and target_file.stat().st_size > 0:
-                    used_expgraph = True
-            except Exception:
-                pass
+            lt_res = _exec_labtalk_checked(op, cmd)
+            if not lt_res["labtalk_completed"]:
+                return None, _labtalk_failure_payload(lt_res, graph=window_name)
+            if target_file.is_file() and target_file.stat().st_size > 0:
+                used_expgraph = True
 
             if not used_expgraph:
                 if gp is None:
                     raise RuntimeError(f"OriginPro did not produce exported {norm_fmt} for '{window_name}'.")
                 exported = gp.save_fig(str(target_file), type=norm_fmt, replace=True, width=eff_width)
                 if exported and Path(exported).is_file():
-                    return Path(exported)
-            return target_file
+                    return Path(exported), None
+            return target_file, None
 
         if dest_path is not None:
-            target = _export_to(dest_path)
+            target, export_err = _export_to(dest_path)
+            if export_err is not None:
+                return export_err
+            assert target is not None
             if not target.is_file() or target.stat().st_size == 0:
                 raise RuntimeError(f"OriginPro did not produce non-empty file at {target.name}")
             raw = target.read_bytes()
@@ -1801,7 +2015,10 @@ def capture_graph(
         else:
             with tempfile.TemporaryDirectory(prefix="originpro_mcp_cap_") as tmpdir:
                 tmp_target = Path(tmpdir) / f"{window_name}.{norm_fmt}"
-                target = _export_to(tmp_target)
+                target, export_err = _export_to(tmp_target)
+                if export_err is not None:
+                    return export_err
+                assert target is not None
                 if not target.is_file() or target.stat().st_size == 0:
                     raise RuntimeError(f"OriginPro did not produce exported {norm_fmt} for '{window_name}'.")
                 raw = target.read_bytes()
@@ -1822,6 +2039,7 @@ def capture_graph(
             "speed_mode": eff_speed_on,
             "fast_3d_aa": eff_fast_3d_aa,
             "bytes": len(raw),
+            "labtalk_completed": True,
             "verified": len(raw) > 0,
         }
         if saved_out:
@@ -1884,10 +2102,15 @@ def list_notes() -> dict[str, Any]:
     """List Notes windows via LabTalk doc -e N."""
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
-        op.lt_exec('string __mcp_notes$ = ""; doc -e N { __mcp_notes$ = __mcp_notes$ + "%H|"; };')
+        lt_res = _exec_labtalk_checked(
+            op,
+            'string __mcp_notes$ = ""; doc -e N { __mcp_notes$ = __mcp_notes$ + "%H|"; };',
+        )
+        if not lt_res["labtalk_completed"]:
+            return _labtalk_failure_payload(lt_res)
         raw = op.get_lt_str("__mcp_notes$")
         names = [n for n in raw.split("|") if n]
-        return {"ok": True, "count": len(names), "notes": names}
+        return {"ok": True, "count": len(names), "notes": names, "labtalk_completed": True}
 
     return run_serialized("list_notes", _op_fn)
 
@@ -2063,6 +2286,9 @@ _VALID_TICK_DIRECTIONS = {
 def _build_batch_style_script(
     fig: dict[str, Any],
     *,
+    graph_name: str = "",
+    layer: int = 0,
+    include_legend: bool = True,
     tick_direction: str | None = None,
     tick_font_size: int | None = None,
     title_font_size: int | None = None,
@@ -2072,6 +2298,12 @@ def _build_batch_style_script(
 ) -> str:
     """Assemble batched LabTalk styling commands ending with a single redraw (doc -uw;)."""
     cmds: list[str] = []
+    if graph_name.strip():
+        escaped_gname = graph_name.strip().replace('"', '""')
+        cmds.append(f'win -a "{escaped_gname}";')
+    if layer > 0:
+        cmds.append(f"page.active = {layer + 1};")
+
     show_top_right = bool(fig.get("show_top_right_axes", True))
     top_right_ticks = bool(fig.get("top_right_ticks", False))
     axis_mode = 3 if show_top_right else 1
@@ -2080,7 +2312,7 @@ def _build_batch_style_script(
     tick_pt = int(tick_font_size if tick_font_size is not None else fig.get("axis_tick_font_size", 26))
     title_pt = int(title_font_size if title_font_size is not None else fig.get("axis_title_font_size", 31))
     legend_pt = int(fig.get("legend_font_size", title_pt))
-    eff_legend_frame = int(bool(fig.get("legend_frame", False) if legend_frame is None else legend_frame))
+    eff_legend_frame = bool(fig.get("legend_frame", False) if legend_frame is None else legend_frame)
     eff_font = str(font_family or fig.get("font_family") or "").strip().replace('"', "")
     eff_tick_dir = (tick_direction or fig.get("tick_direction") or "in").strip().lower()
     tick_dir_code = _VALID_TICK_DIRECTIONS.get(eff_tick_dir, 1)
@@ -2111,106 +2343,29 @@ def _build_batch_style_script(
     if isinstance(page_h, (int, float)) and page_h > 0:
         cmds.append(f"page.height = {float(page_h) * 1000.0:.1f};")
 
-    cmds.append(f"legend.fsize = {legend_pt};")
-    cmds.append(f"legend.showframe = {eff_legend_frame};")
-    cmds.append("legend.background = 0;")
-    cmds.append("legend.attach = 2;")
-    if eff_font:
-        cmds.append(f"legend.font = font({eff_font});")
-    if legend_position and legend_position.strip().lower() == "none":
-        cmds.append("legend.show = 0;")
+    if include_legend:
+        cmds.append(f"legend.fsize = {legend_pt};")
+        cmds.append(f"legend.background = {1 if eff_legend_frame else 0};")
+        cmds.append("legend.attach = 2;")
+        if eff_font:
+            cmds.append(f"legend.font = font({eff_font});")
+        if legend_position is not None:
+            if legend_position.strip().lower() == "none":
+                cmds.append("legend.show = 0;")
+            else:
+                cmds.append("legend.show = 1;")
 
     cmds.append("doc -uw;")
     return " ".join(cmds)
 
 
-def _apply_default_graph_style(
-    op: Any,
+def _position_legend_label(
     gl: Any,
-    xy_series: list[tuple[list[float], list[float]]] | None = None,
-    plot_type: str | int = "l",
-    palette: str = "auto",
-    *,
-    style_override: dict[str, Any] | None = None,
-    tick_direction: str | None = None,
-    tick_font_size: int | None = None,
-    title_font_size: int | None = None,
-    font_family: str | None = None,
-    line_width_override: float | None = None,
-    legend_frame: bool | None = None,
-    legend_position: str | None = None,
+    lgnd: Any,
+    legend_position: str | None,
+    xy_series: list[tuple[list[float], list[float]]] | None,
 ) -> None:
-    """Apply batched publication styling (single LabTalk redraw transaction) to a 2D layer."""
-    prefs = style_override if style_override is not None else get_user_preferences()
-    fig = prefs.get("figure_defaults", {})
-    palettes = prefs.get("color_palettes", {})
-
-    # Keep direct axis/label styling batched in one lt_exec transaction ending with doc -uw;
-    batch_cmd = _build_batch_style_script(
-        fig,
-        tick_direction=tick_direction,
-        tick_font_size=tick_font_size,
-        title_font_size=title_font_size,
-        font_family=font_family,
-        legend_frame=legend_frame,
-        legend_position=legend_position,
-    )
-    try:
-        op.lt_exec(batch_cmd)
-    except Exception:
-        pass
-
-    # Also apply key layer properties via OriginExt layer API for compatibility
-    show_top_right = bool(fig.get("show_top_right_axes", True))
-    top_right_ticks = bool(fig.get("top_right_ticks", False))
-    axis_mode = 3 if show_top_right else 1
-    tick_mode = 1 if top_right_ticks else 0
-    tick_pt = int(tick_font_size if tick_font_size is not None else fig.get("axis_tick_font_size", 26))
-    title_pt = int(title_font_size if title_font_size is not None else fig.get("axis_title_font_size", 31))
-
-    gl.set_int("x.showAxes", axis_mode)
-    gl.set_int("y.showAxes", axis_mode)
-    gl.set_int("x2.ticks", tick_mode)
-    gl.set_int("y2.ticks", tick_mode)
-    gl.set_int("x.showLabels", 1)
-    gl.set_int("y.showLabels", 1)
-    gl.set_int("x.label.pt", tick_pt)
-    gl.set_int("y.label.pt", tick_pt)
-    for lbl_name in ("xb", "yl"):
-        lbl = gl.label(lbl_name)
-        if lbl is not None:
-            lbl.set_int("fsize", title_pt)
-
-    line_width = float(line_width_override if line_width_override is not None else fig.get("line_width", 3.0))
-    symbol_kind = int(fig.get("symbol_kind", 20))
-    symbol_interior = int(fig.get("symbol_interior", 0))
-    symbol_size = int(fig.get("symbol_size", 12))
-
-    plots = list(gl.plot_list())
-    colors = _resolve_plot_colors(palettes, len(plots), plot_type, palette)
-    for idx, dp in enumerate(plots):
-        dp.set_float("line.width", line_width)
-        dp.symbol_kind = symbol_kind
-        dp.symbol_interior = symbol_interior
-        dp.symbol_size = symbol_size
-        if idx < len(colors):
-            dp.color = colors[idx]
-
-    lgnd = gl.label("Legend")
-    if lgnd is None:
-        return
-    lgnd.set_int("fsize", int(fig.get("legend_font_size", 31)))
-    lgnd.set_int("showframe", 1 if (fig.get("legend_frame", False) if legend_frame is None else legend_frame) else 0)
-    lgnd.set_int("background", 0)
-    lgnd.set_int("attach", 2)
-
-    if legend_position and legend_position.strip().lower() == "none":
-        lgnd.set_int("show", 0)
-        return
-
-    if not fig.get("legend_auto_place", True) and not legend_position:
-        return
-
+    """Position legend using data/layer coordinates (with ``legend.attach = 2``)."""
     try:
         xlim = gl.xlim
         ylim = gl.ylim
@@ -2252,9 +2407,207 @@ def _apply_default_graph_style(
         cx, cy = corner_coords[norm_pos]
     else:
         _, cx, cy = _choose_legend_corner(x_lo, x_hi, y_lo, y_hi, dx, dy, xy_series or [])
-    # legend.x / legend.y use data/layer coordinates (with legend.attach = 2)
     lgnd.set_float("x", cx)
     lgnd.set_float("y", cy)
+
+
+def _apply_explicit_style_overrides(
+    op: Any,
+    gl: Any,
+    *,
+    graph_name: str = "",
+    layer: int = 0,
+    xy_series: list[tuple[list[float], list[float]]] | None = None,
+    plot_type: str | int = "l",
+    palette: str = "auto",
+    tick_direction: str | None = None,
+    tick_font_size: int | None = None,
+    title_font_size: int | None = None,
+    font_family: str | None = None,
+    line_width_override: float | None = None,
+    legend_frame: bool | None = None,
+    legend_position: str | None = None,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Apply only explicitly requested styling overrides when ``preset='none'``."""
+    cmds: list[str] = []
+    mismatches: list[str] = []
+    lgnd = gl.label("Legend")
+    need_legend = legend_frame is not None or legend_position is not None
+    if need_legend and lgnd is None:
+        mismatches.append("Legend object not found on graph layer.")
+
+    if tick_direction is not None:
+        code = _VALID_TICK_DIRECTIONS.get(tick_direction.strip().lower(), 1)
+        cmds.append(f"layer.x.ticks = {code};")
+        cmds.append(f"layer.y.ticks = {code};")
+        gl.set_int("x.ticks", code)
+        gl.set_int("y.ticks", code)
+    if tick_font_size is not None:
+        pt = int(tick_font_size)
+        cmds.append(f"layer.x.label.pt = {pt};")
+        cmds.append(f"layer.y.label.pt = {pt};")
+        gl.set_int("x.label.pt", pt)
+        gl.set_int("y.label.pt", pt)
+    if title_font_size is not None:
+        pt = int(title_font_size)
+        cmds.append(f"xb.fsize = {pt};")
+        cmds.append(f"yl.fsize = {pt};")
+        for lbl_name in ("xb", "yl"):
+            lbl = gl.label(lbl_name)
+            if lbl is not None:
+                lbl.set_int("fsize", pt)
+    if font_family is not None and font_family.strip():
+        eff_font = font_family.strip().replace('"', "")
+        cmds.append(f"layer.x.label.font = font({eff_font});")
+        cmds.append(f"layer.y.label.font = font({eff_font});")
+        cmds.append(f"xb.font = font({eff_font});")
+        cmds.append(f"yl.font = font({eff_font});")
+        if lgnd is not None:
+            cmds.append(f"legend.font = font({eff_font});")
+    if legend_frame is not None and lgnd is not None:
+        bg_val = 1 if legend_frame else 0
+        cmds.append(f"legend.background = {bg_val};")
+        lgnd.set_int("background", bg_val)
+    if legend_position is not None and lgnd is not None:
+        norm_pos = legend_position.strip().lower()
+        if norm_pos == "none":
+            cmds.append("legend.show = 0;")
+            lgnd.set_int("show", 0)
+        else:
+            cmds.append("legend.show = 1;")
+            cmds.append("legend.attach = 2;")
+            lgnd.set_int("show", 1)
+            lgnd.set_int("attach", 2)
+            _position_legend_label(gl, lgnd, legend_position, xy_series)
+
+    lt_res: dict[str, Any] | None = None
+    if cmds:
+        prefix: list[str] = []
+        if graph_name.strip():
+            escaped_gname = graph_name.strip().replace('"', '""')
+            prefix.append(f'win -a "{escaped_gname}";')
+        if layer > 0:
+            prefix.append(f"page.active = {layer + 1};")
+        batch_cmd = " ".join([*prefix, *cmds, "doc -uw;"])
+        lt_res = _exec_labtalk_checked(op, batch_cmd)
+        if not lt_res["labtalk_completed"]:
+            return lt_res, mismatches
+
+    plots = list(gl.plot_list())
+    if line_width_override is not None:
+        lw = float(line_width_override)
+        for dp in plots:
+            dp.set_float("line.width", lw)
+    if palette in {"sequential", "categorical"}:
+        palettes = get_user_preferences().get("color_palettes", {})
+        colors = _resolve_plot_colors(palettes, len(plots), plot_type, palette)
+        for idx, dp in enumerate(plots):
+            if idx < len(colors):
+                dp.color = colors[idx]
+
+    return lt_res, mismatches
+
+
+def _apply_default_graph_style(
+    op: Any,
+    gl: Any,
+    xy_series: list[tuple[list[float], list[float]]] | None = None,
+    plot_type: str | int = "l",
+    palette: str = "auto",
+    *,
+    graph_name: str = "",
+    layer: int = 0,
+    style_override: dict[str, Any] | None = None,
+    tick_direction: str | None = None,
+    tick_font_size: int | None = None,
+    title_font_size: int | None = None,
+    font_family: str | None = None,
+    line_width_override: float | None = None,
+    legend_frame: bool | None = None,
+    legend_position: str | None = None,
+) -> dict[str, Any]:
+    """Apply batched publication styling (single LabTalk redraw transaction) to a 2D layer."""
+    prefs = style_override if style_override is not None else get_user_preferences()
+    fig = prefs.get("figure_defaults", {})
+    palettes = prefs.get("color_palettes", {})
+
+    lgnd = gl.label("Legend")
+    include_legend = lgnd is not None
+    # Keep direct axis/label styling batched in one lt_exec transaction ending with doc -uw;
+    batch_cmd = _build_batch_style_script(
+        fig,
+        graph_name=graph_name,
+        layer=layer,
+        include_legend=include_legend,
+        tick_direction=tick_direction,
+        tick_font_size=tick_font_size,
+        title_font_size=title_font_size,
+        font_family=font_family,
+        legend_frame=legend_frame,
+        legend_position=legend_position,
+    )
+    lt_res = _exec_labtalk_checked(op, batch_cmd)
+    if not lt_res["labtalk_completed"]:
+        return lt_res
+
+    # Also apply key layer properties via OriginExt layer API for compatibility
+    show_top_right = bool(fig.get("show_top_right_axes", True))
+    top_right_ticks = bool(fig.get("top_right_ticks", False))
+    axis_mode = 3 if show_top_right else 1
+    tick_mode = 1 if top_right_ticks else 0
+    tick_pt = int(tick_font_size if tick_font_size is not None else fig.get("axis_tick_font_size", 26))
+    title_pt = int(title_font_size if title_font_size is not None else fig.get("axis_title_font_size", 31))
+
+    gl.set_int("x.showAxes", axis_mode)
+    gl.set_int("y.showAxes", axis_mode)
+    gl.set_int("x2.ticks", tick_mode)
+    gl.set_int("y2.ticks", tick_mode)
+    gl.set_int("x.showLabels", 1)
+    gl.set_int("y.showLabels", 1)
+    gl.set_int("x.label.pt", tick_pt)
+    gl.set_int("y.label.pt", tick_pt)
+    if tick_direction is not None:
+        gl.set_int("x.ticks", _VALID_TICK_DIRECTIONS.get(tick_direction.strip().lower(), 1))
+        gl.set_int("y.ticks", _VALID_TICK_DIRECTIONS.get(tick_direction.strip().lower(), 1))
+    for lbl_name in ("xb", "yl"):
+        lbl = gl.label(lbl_name)
+        if lbl is not None:
+            lbl.set_int("fsize", title_pt)
+
+    line_width = float(line_width_override if line_width_override is not None else fig.get("line_width", 3.0))
+    symbol_kind = int(fig.get("symbol_kind", 20))
+    symbol_interior = int(fig.get("symbol_interior", 0))
+    symbol_size = int(fig.get("symbol_size", 12))
+
+    plots = list(gl.plot_list())
+    colors = _resolve_plot_colors(palettes, len(plots), plot_type, palette)
+    for idx, dp in enumerate(plots):
+        dp.set_float("line.width", line_width)
+        dp.symbol_kind = symbol_kind
+        dp.symbol_interior = symbol_interior
+        dp.symbol_size = symbol_size
+        if idx < len(colors):
+            dp.color = colors[idx]
+
+    if lgnd is None:
+        return lt_res
+    eff_legend_frame = bool(fig.get("legend_frame", False) if legend_frame is None else legend_frame)
+    lgnd.set_int("fsize", int(fig.get("legend_font_size", 31)))
+    lgnd.set_int("background", 1 if eff_legend_frame else 0)
+    lgnd.set_int("attach", 2)
+
+    if legend_position and legend_position.strip().lower() == "none":
+        lgnd.set_int("show", 0)
+        return lt_res
+
+    if legend_position is not None:
+        lgnd.set_int("show", 1)
+
+    if not fig.get("legend_auto_place", True) and not legend_position:
+        return lt_res
+
+    _position_legend_label(gl, lgnd, legend_position, xy_series)
+    return lt_res
 
 
 def _validate_template_arg(template: str) -> tuple[str, str | None]:
@@ -2423,6 +2776,27 @@ def plot_and_style_graph(
             if rescale:
                 gl.rescale()
 
+        extra_mismatches: list[str] = []
+        lt_completed: bool | None = None
+        target_lname = long_name.strip()
+        if not creating_new and target_lname:
+            gp.lname = target_lname
+            actual_lname = str(getattr(gp, "lname", "") or "")
+            if actual_lname != target_lname:
+                esc_gn = str(gp.name).replace('"', '""')
+                esc_ln = target_lname.replace('"', '""')
+                lt_res = _exec_labtalk_checked(
+                    op, f'win -a "{esc_gn}"; page.longname$ = "{esc_ln}";'
+                )
+                if not lt_res["labtalk_completed"]:
+                    return _labtalk_failure_payload(lt_res, graph=gp.name)
+                lt_completed = True
+                actual_lname = str(getattr(gp, "lname", "") or "")
+                if actual_lname != target_lname:
+                    extra_mismatches.append(
+                        f"long_name requested {target_lname!r} != actual {actual_lname!r}"
+                    )
+
         ax_x = gl.axis("x")
         if x_scale is not None:
             ax_x.scale = x_scale
@@ -2439,13 +2813,33 @@ def plot_and_style_graph(
         if y_title is not None:
             ax_y.title = y_title
 
+        has_explicit_overrides = any(
+            v is not None
+            for v in (
+                tick_direction,
+                tick_font_size,
+                title_font_size,
+                font_family,
+                line_width,
+                legend_position,
+                legend_frame,
+            )
+        ) or palette in {"sequential", "categorical"}
+
         if style_bundle is not None:
-            _apply_default_graph_style(
+            if (
+                legend_frame is not None
+                or (legend_position is not None and legend_position.strip().lower() != "none")
+            ) and gl.label("Legend") is None:
+                extra_mismatches.append("Legend object not found on graph layer.")
+            lt_res = _apply_default_graph_style(
                 op,
                 gl,
                 xy_series=xy_series,
                 plot_type=plot_type,
                 palette=palette,
+                graph_name=str(gp.name),
+                layer=layer,
                 style_override=style_bundle,
                 tick_direction=tick_direction,
                 tick_font_size=tick_font_size,
@@ -2455,16 +2849,45 @@ def plot_and_style_graph(
                 legend_frame=legend_frame,
                 legend_position=legend_position,
             )
+            if not lt_res["labtalk_completed"]:
+                return _labtalk_failure_payload(lt_res, graph=gp.name)
+            lt_completed = True
+        elif has_explicit_overrides:
+            lt_res, ov_mismatches = _apply_explicit_style_overrides(
+                op,
+                gl,
+                graph_name=str(gp.name),
+                layer=layer,
+                xy_series=xy_series,
+                plot_type=plot_type,
+                palette=palette,
+                tick_direction=tick_direction,
+                tick_font_size=tick_font_size,
+                title_font_size=title_font_size,
+                font_family=font_family,
+                line_width_override=line_width,
+                legend_frame=legend_frame,
+                legend_position=legend_position,
+            )
+            extra_mismatches.extend(ov_mismatches)
+            if lt_res is not None:
+                if not lt_res["labtalk_completed"]:
+                    return _labtalk_failure_payload(lt_res, graph=gp.name)
+                lt_completed = True
 
         # Verification-first readback: report what Origin actually did
         actual_x = _inspect_axis(gl, "x")
         actual_y = _inspect_axis(gl, "y")
         plot_count = len(list(gl.plot_list()))
         layer_count = len(list(gp))
-        mismatches = _verify_axis_readback(
-            actual_x, label="x", req_from=x_from, req_to=x_to, req_scale=x_scale, req_title=x_title
-        ) + _verify_axis_readback(
-            actual_y, label="y", req_from=y_from, req_to=y_to, req_scale=y_scale, req_title=y_title
+        mismatches = (
+            extra_mismatches
+            + _verify_axis_readback(
+                actual_x, label="x", req_from=x_from, req_to=x_to, req_scale=x_scale, req_title=x_title
+            )
+            + _verify_axis_readback(
+                actual_y, label="y", req_from=y_from, req_to=y_to, req_scale=y_scale, req_title=y_title
+            )
         )
         if creating_new and plot_count == 0:
             mismatches.append("plot_count is 0 after creating graph.")
@@ -2478,12 +2901,14 @@ def plot_and_style_graph(
             "layer_count": layer_count,
             "plot_count": plot_count,
             "preset": norm_preset,
-            "palette": palette if norm_preset != "none" else "none",
+            "palette": palette if (norm_preset != "none" or palette in {"sequential", "categorical"}) else "none",
             "x_axis": actual_x,
             "y_axis": actual_y,
             "uses_master_page": _graph_uses_master_page(op, gp),
             "verified": not mismatches,
         }
+        if lt_completed is not None:
+            payload["labtalk_completed"] = lt_completed
         if wb_name:
             payload["book"] = wb_name
             payload["sheet"] = wks_name
@@ -2545,13 +2970,16 @@ def create_graph(
             gl.axis("y").title = y_title
         if apply_default_style:
             xy_series = _collect_xy_series(wks, x_col, target_y_cols)
-            _apply_default_graph_style(
+            lt_res = _apply_default_graph_style(
                 op,
                 gl,
                 xy_series=xy_series,
                 plot_type=plot_type,
                 palette=palette,
+                graph_name=str(gp.name),
             )
+            if not lt_res["labtalk_completed"]:
+                return _labtalk_failure_payload(lt_res, graph=gp.name)
         return {
             "ok": True,
             "graph": gp.name,
@@ -2636,8 +3064,83 @@ def inspect_graph(graph_name: str = "") -> dict[str, Any]:
 def _pick_stat(stats: dict[str, Any], *keys: str) -> Any:
     for key in keys:
         if key in stats:
-            return _sanitize_json_value(stats[key])
+            val = _sanitize_json_value(stats[key])
+            if val is not None:
+                return val
     return None
+
+
+def _extract_nlfit_stats(
+    raw: dict[str, Any],
+    extracted_params: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Extract normalized NLFit statistics across OriginPro 2025 result() key layouts."""
+    flat_stats = _flatten_fit_stats(raw)
+    r_squared = _pick_stat(flat_stats, "cod", "cod1", "RSqCOD", "R-Square (COD)", "RSq", "R2")
+    adj_r_squared = _pick_stat(flat_stats, "adjr", "adjr1", "AdjRSq", "Adj. R-Square")
+    reduced_chi_square = _pick_stat(
+        flat_stats, "chisqr", "chisqr1", "reduced_chisq", "ReducedChiSq", "Reduced Chi-Sqr", "redchi"
+    )
+    chi_square = _pick_stat(flat_stats, "chisq", "chisq1", "ChiSq", "Chi-Sqr", "chi2")
+    residual_sum_of_squares = _pick_stat(
+        flat_stats, "ssr", "ssr1", "RSS", "Residual Sum of Squares"
+    )
+    dof = _pick_stat(flat_stats, "dof", "dof1", "DOF", "Degrees of Freedom")
+    n_points = _pick_stat(
+        flat_stats, "npts", "npts1", "pts", "pts1", "N", "n", "Points", "Number of Points"
+    )
+    iterations_run = _pick_stat(flat_stats, "niter", "Iterations", "NIter")
+    fit_status = _pick_stat(flat_stats, "fitstatus", "fitstatus1", "status", "Status", "conv")
+
+    if chi_square is None:
+        if (
+            isinstance(reduced_chi_square, (int, float))
+            and not isinstance(reduced_chi_square, bool)
+            and isinstance(dof, (int, float))
+            and not isinstance(dof, bool)
+            and float(dof) > 0
+        ):
+            chi_square = float(reduced_chi_square) * float(dof)
+        elif isinstance(residual_sum_of_squares, (int, float)) and not isinstance(residual_sum_of_squares, bool):
+            chi_square = float(residual_sum_of_squares)
+
+    if (
+        reduced_chi_square is None
+        and isinstance(chi_square, (int, float))
+        and not isinstance(chi_square, bool)
+        and isinstance(dof, (int, float))
+        and not isinstance(dof, bool)
+        and float(dof) > 0
+    ):
+        reduced_chi_square = float(chi_square) / float(dof)
+
+    if n_points is None and isinstance(dof, (int, float)) and not isinstance(dof, bool):
+        n_free_params = sum(1 for p in extracted_params.values() if p.get("fixed") is not True)
+        n_points = int(round(float(dof))) + n_free_params
+
+    if isinstance(n_points, float) and n_points.is_integer():
+        n_points = int(n_points)
+    if isinstance(dof, float) and dof.is_integer():
+        dof = int(dof)
+
+    converged: bool | None = None
+    if isinstance(fit_status, (int, float)) and not isinstance(fit_status, bool):
+        converged = int(fit_status) in {1, 100}
+    elif isinstance(fit_status, str):
+        converged = "converg" in fit_status.lower() or "success" in fit_status.lower()
+
+    return {
+        "r_squared": r_squared,
+        "adj_r_squared": adj_r_squared,
+        "reduced_chi_square": reduced_chi_square,
+        "chi_square": chi_square,
+        "residual_sum_of_squares": residual_sum_of_squares,
+        "n_points": n_points,
+        "dof": dof,
+        "iterations_run": iterations_run,
+        "fit_status": fit_status,
+        "converged": converged,
+    }
 
 
 def linear_fit(
@@ -2997,17 +3500,10 @@ def fit_curve(
             except Exception as exc:
                 warnings.append(f"Report generation failed: {exc}")
 
-        flat_stats = _flatten_fit_stats(raw)
-        fit_status = _pick_stat(flat_stats, "fitstatus", "status", "Status", "conv")
-        converged: bool | None = None
-        if isinstance(fit_status, (int, float)):
-            converged = int(fit_status) in {1, 100}
-        elif isinstance(fit_status, str):
-            converged = "converg" in fit_status.lower() or "success" in fit_status.lower()
-        if converged is False:
-            warnings.append(f"Fit did not converge (status={fit_status!r}).")
-
         extracted = _extract_nlfit_parameters(raw)
+        nl_stats = _extract_nlfit_stats(raw, extracted)
+        if nl_stats["converged"] is False:
+            warnings.append(f"Fit did not converge (status={nl_stats['fit_status']!r}).")
         if not extracted:
             warnings.append("No fitted parameters returned by NLFit.result().")
 
@@ -3019,16 +3515,7 @@ def fit_curve(
             "y_col": y_col,
             "model": clean_model,
             "parameters": extracted,
-            "r_squared": _pick_stat(flat_stats, "cod", "RSqCOD", "R-Square (COD)", "RSq", "R2"),
-            "adj_r_squared": _pick_stat(flat_stats, "adjr", "AdjRSq", "Adj. R-Square"),
-            "reduced_chi_square": _pick_stat(flat_stats, "chisqr", "ReducedChiSq", "Reduced Chi-Sqr", "redchi"),
-            "chi_square": _pick_stat(flat_stats, "chisq", "ChiSq", "Chi-Sqr"),
-            "residual_sum_of_squares": _pick_stat(flat_stats, "ssr", "RSS", "Residual Sum of Squares"),
-            "n_points": _pick_stat(flat_stats, "npts", "N", "Points", "Number of Points"),
-            "dof": _pick_stat(flat_stats, "dof", "DOF", "Degrees of Freedom"),
-            "iterations_run": _pick_stat(flat_stats, "niter", "Iterations", "NIter"),
-            "fit_status": fit_status,
-            "converged": converged,
+            **nl_stats,
             "report_created": report_created,
             "verified": not warnings,
         }
@@ -3067,27 +3554,17 @@ def batch_analyze(
 ) -> dict[str, Any]:
     """Batch-import, optionally fit (report-free), and plot multiple datasets in one call."""
     importing = bool(paths) or bool(folder.strip())
+    import_plan: dict[str, Any] | None = None
     if importing:
-        imp_res = import_multiple_files(
+        import_plan, plan_err = _prepare_multi_import(
             paths=paths,
-            book_name=book,
-            shared_x=shared_x,
-            baseline_path=baseline_path,
             folder=folder,
             pattern=pattern,
+            baseline_path=baseline_path,
             dtype=dtype,
-            keep_dc=keep_dc,
-            timeout=timeout or 90.0,
         )
-        if not imp_res.get("ok"):
-            return imp_res
-        target_book = str(imp_res.get("book", ""))
-        target_sheet: str | int = str(imp_res.get("sheet", ""))
-        imported_files = imp_res.get("file_stems", [])
-    else:
-        target_book = book
-        target_sheet = sheet
-        imported_files = []
+        if plan_err or import_plan is None:
+            return plan_err or {"ok": False, "error": "Invalid import parameters."}
 
     tpl_resolved, tpl_err = _validate_template_arg(template)
     if tpl_err:
@@ -3097,6 +3574,26 @@ def batch_analyze(
 
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
+        if importing and import_plan is not None:
+            imp_res = _import_multiple_files_in_op(
+                op,
+                file_paths=import_plan["file_paths"],
+                base_file=import_plan["base_file"],
+                dtype_norm=import_plan["dtype_norm"],
+                book_name=book,
+                shared_x=shared_x,
+                keep_dc=keep_dc,
+            )
+            if not imp_res.get("ok"):
+                return imp_res
+            target_book = str(imp_res.get("book", ""))
+            target_sheet: str | int = str(imp_res.get("sheet", ""))
+            imported_files = imp_res.get("file_stems", [])
+        else:
+            target_book = book
+            target_sheet = sheet
+            imported_files = []
+
         wks = _resolve_worksheet(op, book=target_book, sheet=target_sheet)
         wb = wks.get_book()
         ncols = int(wks.cols)
@@ -3156,27 +3653,23 @@ def batch_analyze(
                         raw = nl.result() or {}
                         if create_report:
                             nl.report()
-                        flat_stats = _flatten_fit_stats(raw)
-                        fs = _pick_stat(flat_stats, "fitstatus", "status", "Status", "conv")
-                        conv: bool | None = None
-                        if isinstance(fs, (int, float)):
-                            conv = int(fs) in {1, 100}
-                        elif isinstance(fs, str):
-                            conv = "converg" in fs.lower() or "success" in fs.lower()
+                        ext_params = _extract_nlfit_parameters(raw)
+                        nl_stats = _extract_nlfit_stats(raw, ext_params)
                         results.append(
                             {
                                 "label": lbl,
                                 "x_col": xc,
                                 "y_col": yc,
-                                "r_squared": _pick_stat(flat_stats, "cod", "RSqCOD", "R-Square (COD)", "RSq", "R2"),
-                                "converged": conv,
-                                "parameters": _extract_nlfit_parameters(raw),
+                                "r_squared": nl_stats["r_squared"],
+                                "converged": nl_stats["converged"],
+                                "parameters": ext_params,
                             }
                         )
                 except Exception as exc:
                     failures.append({"label": lbl, "x_col": xc, "y_col": yc, "error": redact_paths(str(exc))})
 
         graph_name_out: str | None = None
+        lt_completed: bool | None = True if (importing and imp_res.get("labtalk_completed")) else None
         if plot and pairs:
             gp = op.new_graph(template=tpl_resolved)
             if gp is not None:
@@ -3191,14 +3684,23 @@ def batch_analyze(
                 if (preset or "default").strip().lower() != "none":
                     style_bundle = resolve_style_preset(preset, house_style=house_style)
                     xy_series = _collect_xy_series(wks, pairs[0][0], [p[1] for p in pairs])
-                    _apply_default_graph_style(
+                    lt_res = _apply_default_graph_style(
                         op,
                         gl,
                         xy_series=xy_series,
                         plot_type="l",
                         palette=palette,
+                        graph_name=str(gp.name),
                         style_override=style_bundle,
                     )
+                    if not lt_res["labtalk_completed"]:
+                        return _labtalk_failure_payload(
+                            lt_res,
+                            book=wb.name,
+                            sheet=wks.name,
+                            graph=gp.name,
+                        )
+                    lt_completed = True
                 graph_name_out = gp.name
 
         payload: dict[str, Any] = {
@@ -3212,6 +3714,8 @@ def batch_analyze(
             "results": results,
             "failures": failures,
         }
+        if lt_completed is not None:
+            payload["labtalk_completed"] = lt_completed
         if graph_name_out:
             payload["graph"] = graph_name_out
         return payload
@@ -3475,13 +3979,8 @@ def nonlinear_fit(
         model.fit(iter_arg)
         raw = model.result() or {}
 
-        flat_stats = _flatten_fit_stats(raw)
-        fit_status = _pick_stat(flat_stats, "fitstatus", "status", "Status", "conv")
-        converged: bool | None = None
-        if isinstance(fit_status, (int, float)):
-            converged = int(fit_status) in {1, 100}
-        elif isinstance(fit_status, str):
-            converged = "converg" in fit_status.lower() or "success" in fit_status.lower()
+        extracted = _extract_nlfit_parameters(raw)
+        nl_stats = _extract_nlfit_stats(raw, extracted)
 
         return {
             "ok": True,
@@ -3490,21 +3989,8 @@ def nonlinear_fit(
             "x_col": x_col,
             "y_col": y_col,
             "func_name": clean_func,
-            "parameters": _extract_nlfit_parameters(raw),
-            "r_squared": _pick_stat(flat_stats, "cod", "RSqCOD", "R-Square (COD)", "RSq", "R2"),
-            "adj_r_squared": _pick_stat(flat_stats, "adjr", "AdjRSq", "Adj. R-Square"),
-            "reduced_chi_square": _pick_stat(
-                flat_stats, "chisqr", "ReducedChiSq", "Reduced Chi-Sqr", "redchi"
-            ),
-            "chi_square": _pick_stat(flat_stats, "chisq", "ChiSq", "Chi-Sqr"),
-            "residual_sum_of_squares": _pick_stat(
-                flat_stats, "ssr", "RSS", "Residual Sum of Squares"
-            ),
-            "n_points": _pick_stat(flat_stats, "npts", "N", "Points", "Number of Points"),
-            "dof": _pick_stat(flat_stats, "dof", "DOF", "Degrees of Freedom"),
-            "iterations_run": _pick_stat(flat_stats, "niter", "Iterations", "NIter"),
-            "fit_status": fit_status,
-            "converged": converged,
+            "parameters": extracted,
+            **nl_stats,
             "details": _sanitize_json_value(raw),
         }
 

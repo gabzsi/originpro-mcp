@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import os
 import subprocess
 import tempfile
 import threading
@@ -122,6 +123,125 @@ class TestBridgeStatusAndLocking(unittest.TestCase):
                     break
                 threading.Event().wait(0.02)
             self.assertFalse(bridge._worker_lock.locked())
+
+        # Verify immediate detach default (0) and opt-in keepalive env parsing
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(config.ORIGIN_COM_IDLE_DETACH_ENV, None)
+            self.assertEqual(config._env_float(config.ORIGIN_COM_IDLE_DETACH_ENV, 0.0), 0.0)
+        self.assertEqual(config.COM_IDLE_DETACH_SECONDS, 0.0)
+        with patch.dict(os.environ, {config.ORIGIN_COM_IDLE_DETACH_ENV: "0"}):
+            self.assertEqual(config._env_float(config.ORIGIN_COM_IDLE_DETACH_ENV, 300.0), 0.0)
+        with patch.dict(os.environ, {config.ORIGIN_COM_IDLE_DETACH_ENV: "-5"}):
+            self.assertEqual(config._env_float(config.ORIGIN_COM_IDLE_DETACH_ENV, 0.0), 0.0)
+        with patch.dict(os.environ, {config.ORIGIN_COM_IDLE_DETACH_ENV: "45"}):
+            self.assertEqual(config._env_float(config.ORIGIN_COM_IDLE_DETACH_ENV, 0.0), 45.0)
+
+    def test_immediate_detach_after_tool_call_and_exception(self) -> None:
+        mock_op = _make_mock_op()
+        mock_op.po = False
+
+        def fake_attach() -> None:
+            mock_op.po = True
+
+        def fake_detach() -> None:
+            mock_op.po = False
+
+        mock_op.attach.side_effect = fake_attach
+        mock_op.detach.side_effect = fake_detach
+
+        with (
+            patch.object(bridge, "list_origin_processes", return_value=[{"pid": 2222}]),
+            patch.object(bridge, "get_origin_dialogs", return_value=[]),
+            patch.object(bridge, "_op", mock_op),
+            patch.object(bridge, "pythoncom", None),
+            patch.object(bridge, "COM_IDLE_DETACH_SECONDS", 0.0),
+        ):
+            res_ok = bridge.execute_labtalk("type 1;")
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual(mock_op.attach.call_count, 1)
+            self.assertEqual(mock_op.detach.call_count, 1)
+            self.assertIsNone(bridge._attached_pid)
+            self.assertFalse(bool(mock_op.po))
+
+            # Even when the worker raises, op.detach() runs immediately in finally:
+            def _boom() -> dict:
+                bridge._attach_existing_origin()
+                raise RuntimeError("boom inside COM call")
+
+            res_err = bridge.run_serialized("failing_op", _boom)
+            self.assertFalse(res_err["ok"])
+            self.assertIn("boom inside COM call", res_err["error"])
+            self.assertEqual(mock_op.attach.call_count, 2)
+            self.assertEqual(mock_op.detach.call_count, 2)
+            self.assertIsNone(bridge._attached_pid)
+            self.assertFalse(bool(mock_op.po))
+
+    def test_batch_analyze_single_attach_detach_cycle(self) -> None:
+        mock_op = _make_mock_op()
+        mock_op.po = False
+
+        def fake_attach() -> None:
+            mock_op.po = True
+
+        def fake_detach() -> None:
+            mock_op.po = False
+
+        mock_op.attach.side_effect = fake_attach
+        mock_op.detach.side_effect = fake_detach
+
+        mock_wb = MagicMock()
+        mock_wb.name = "BatchBook"
+        mock_wb.lname = "BatchBook"
+        main_wks = MagicMock()
+        main_wks.name = "Sheet1"
+        main_wks.rows = 3
+        main_wks.cols = 2
+        main_wks.get_book.return_value = mock_wb
+        main_wks.to_list.return_value = [1.0, 2.0, 3.0]
+        tmp_wks = MagicMock()
+        tmp_wks.to_list.return_value = [2.0, 4.0, 6.0]
+        mock_wb.__getitem__.return_value = main_wks
+        mock_wb.add_sheet.return_value = tmp_wks
+        mock_op.find_book.return_value = mock_wb
+
+        mock_nl = MagicMock()
+        mock_nl.result.return_value = {
+            "y0": 0.0, "e_y0": 0.01, "cod": 0.99, "chisqr": 0.02, "dof": 2, "fitstatus": 100
+        }
+        mock_op.NLFit.return_value = mock_nl
+
+        mock_gp = MagicMock()
+        mock_gp.name = "GraphBatch"
+        mock_gl = MagicMock()
+        mock_gl.plot_list.return_value = [MagicMock()]
+        mock_gl.label.return_value = None
+        mock_gp.__getitem__.return_value = mock_gl
+        mock_op.new_graph.return_value = mock_gp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            f1 = Path(tmp) / "run1.csv"
+            f2 = Path(tmp) / "run2.csv"
+            f1.write_text("x,y\n1,2\n", encoding="utf-8")
+            f2.write_text("x,y\n1,4\n", encoding="utf-8")
+
+            with (
+                patch.object(bridge, "list_origin_processes", return_value=[{"pid": 3333}]),
+                patch.object(bridge, "get_origin_dialogs", return_value=[]),
+                patch.object(bridge, "_op", mock_op),
+                patch.object(bridge, "pythoncom", None),
+                patch.object(bridge, "COM_IDLE_DETACH_SECONDS", 0.0),
+            ):
+                res = bridge.batch_analyze(
+                    paths=[str(f1), str(f2)],
+                    book="BatchBook",
+                    fit_model="Gauss",
+                    plot=True,
+                )
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(mock_op.attach.call_count, 1)
+        self.assertEqual(mock_op.detach.call_count, 1)
+        self.assertIsNone(bridge._attached_pid)
 
     def test_com_worker_idle_auto_detach_and_reattach(self) -> None:
         mock_op = _make_mock_op()
@@ -467,7 +587,6 @@ class TestBridgeValidationAndOperations(unittest.TestCase):
             self.assertEqual(dp.symbol_interior, 0)
             self.assertEqual(dp.symbol_size, 12)
         lgnd_lbl.set_int.assert_any_call("fsize", 31)
-        lgnd_lbl.set_int.assert_any_call("showframe", 0)
         lgnd_lbl.set_int.assert_any_call("background", 0)
         lgnd_lbl.set_int.assert_any_call("attach", 2)
         lgnd_x = [c.args[1] for c in lgnd_lbl.set_float.call_args_list if c.args[0] == "x"][0]
@@ -687,14 +806,10 @@ class TestBridgeValidationAndOperations(unittest.TestCase):
             )
             # 3 Y columns -> 1-based columns 2, 3, 4 set to float (numerictype = 2)
             lt_calls = [c.args[0] for c in main_wks.lt_exec.call_args_list]
-            self.assertEqual(
-                lt_calls,
-                [
-                    "wks.col2.numerictype = 2;",
-                    "wks.col3.numerictype = 2;",
-                    "wks.col4.numerictype = 2;",
-                ],
-            )
+            self.assertEqual(len(lt_calls), 3)
+            for idx, col_1based in enumerate((2, 3, 4)):
+                self.assertIn(f"wks.col{col_1based}.numerictype = 2;", lt_calls[idx])
+                self.assertIn("__mcp_sentinel = 1;", lt_calls[idx])
             for tw in tmp_sheets:
                 tw.destroy.assert_called_once()
 

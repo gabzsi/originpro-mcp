@@ -23,12 +23,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import bridge
+from . import bridge, dialogs
 from .safety import redact_paths, validate_path_in_allowed_dirs
 
 MAX_POWERPOINT_GRAPHS = 30
 PP_LAYOUT_TITLE_ONLY = 11
 PP_LAYOUT_BLANK = 12
+_POWERPOINT_EXECUTABLE_NAMES = frozenset({"powerpnt.exe"})
 _TAG_KEY_GRAPH = "originpro_mcp_graph"
 _ALT_PREFIX = "originpro-mcp:graph="
 _PASTE_MAX_ATTEMPTS = 5
@@ -75,21 +76,29 @@ def _dispatch_powerpoint() -> Any:
             return win32com.client.dynamic.Dispatch("PowerPoint.Application")
 
 
+def _list_powerpoint_pids() -> list[int]:
+    """Return PIDs of currently running POWERPNT.EXE processes (empty on non-Windows)."""
+    return dialogs.list_process_pids(_POWERPOINT_EXECUTABLE_NAMES)
+
+
 def _connect_powerpoint() -> tuple[Any, bool]:
     """Attach to an existing PowerPoint instance if running, else launch a new one.
 
     Returns ``(ppt_app, created_new)``.
     """
-    if sys.platform != "win32":
-        return _dispatch_powerpoint(), False
-    try:
-        import win32com.client  # type: ignore[import-untyped]
+    preexisting_pids = _list_powerpoint_pids()
+    if preexisting_pids:
+        if sys.platform == "win32":
+            try:
+                import win32com.client  # type: ignore[import-untyped]
 
-        existing = win32com.client.GetActiveObject("PowerPoint.Application")
-        if existing is not None:
-            return existing, False
-    except Exception:  # noqa: BLE001
-        pass
+                existing = win32com.client.GetActiveObject("PowerPoint.Application")
+                if existing is not None:
+                    return existing, False
+            except Exception:  # noqa: BLE001
+                pass
+        return _dispatch_powerpoint(), False
+
     return _dispatch_powerpoint(), True
 
 
@@ -233,6 +242,36 @@ def _find_existing_graph_shape(pres: Any, graph_name: str) -> tuple[Any, Any, in
     return None
 
 
+def _update_slide_title(slide: Any, new_title: str) -> bool:
+    """Update a slide's title text box if present (supports Title placeholder fallback)."""
+    shapes = getattr(slide, "Shapes", None)
+    if shapes is None:
+        return False
+    has_title = getattr(shapes, "HasTitle", True)
+    if has_title:
+        try:
+            title_shape = shapes.Title
+            if title_shape is not None:
+                title_shape.TextFrame.TextRange.Text = new_title
+                return True
+        except Exception:
+            pass
+    try:
+        sh_count = int(shapes.Count)
+    except Exception:
+        return False
+    for sh_idx in range(1, sh_count + 1):
+        try:
+            candidate = shapes(sh_idx)
+            ph = getattr(candidate, "PlaceholderFormat", None)
+            if ph is not None and int(ph.Type) in (1, 3):  # ppPlaceholderTitle, ppPlaceholderCenterTitle
+                candidate.TextFrame.TextRange.Text = new_title
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def _export_graph_fallback_png(op: Any, gp: Any, tmpdir: Path, dpi: int) -> Path:
     """Render a high-DPI PNG (Speed Mode off) for graphs incompatible with OLE embedding."""
     bound_dpi = max(150, min(int(dpi), 600))
@@ -247,8 +286,8 @@ def _export_graph_fallback_png(op: Any, gp: Any, tmpdir: Path, dpi: int) -> Path
             f'filename:="{gp.name}_fallback" tr1.unit:=2 tr1.width:={width_px} '
             f'tr2.png.dots:={bound_dpi} tr.Margin:=tight tr.SpeedMode:=0 tr.AntiAlias:=2;'
         )
-        ok = op.lt_exec(cmd)
-        if ok is True and out_path.is_file() and out_path.stat().st_size > 0:
+        lt_res = bridge._exec_labtalk_checked(op, cmd)
+        if lt_res["labtalk_completed"] and out_path.is_file() and out_path.stat().st_size > 0:
             used_expgraph = True
     except Exception:
         pass
@@ -275,7 +314,10 @@ def send_graphs_to_powerpoint(
     add_titles: bool = True,
     append: bool = True,
     save: bool = True,
-    visible: bool = True,
+    visible: bool = False,
+    keep_open: bool = False,
+    slide_title: str | None = None,
+    update_titles: bool = True,
     overwrite: bool = False,
     backup_copy: bool = False,
     slide_index: int | None = None,
@@ -311,35 +353,40 @@ def send_graphs_to_powerpoint(
             target_name = next((g.strip() for g in graphs if isinstance(g, str) and g.strip()), "")
 
         def _clip_fn() -> dict[str, Any]:
-            op = bridge._attach_existing_origin()
-            gp = op.find_graph(target_name) if target_name else op.find_graph()
-            if gp is None:
-                raise ValueError(
-                    f"Graph '{target_name}' not found." if target_name else "No active graph found."
-                )
-            uses_mp = bridge._graph_uses_master_page(op, gp)
-            warnings: list[str] = []
-            if uses_mp:
-                msg = (
-                    f"Graph '{gp.name}' uses Master Page elements; OriginLab does not support "
-                    "OLE embedding for Master Page graphs. Consider PNG export fallback."
-                )
-                if norm_fallback == "error":
-                    return {"ok": False, "error": msg, "uses_master_page": True, "graph": gp.name}
-                warnings.append(msg)
-            gp.copy_page("OLE", ratio=bound_ratio)
-            payload: dict[str, Any] = {
-                "ok": True,
-                "mode": "clipboard",
-                "graph": gp.name,
-                "long_name": gp.lname,
-                "format": "OLE",
-                "ratio": bound_ratio,
-                "uses_master_page": uses_mp,
-            }
-            if warnings:
-                payload["warnings"] = warnings
-            return payload
+            gp: Any = None
+            try:
+                op = bridge._attach_existing_origin()
+                gp = op.find_graph(target_name) if target_name else op.find_graph()
+                if gp is None:
+                    raise ValueError(
+                        f"Graph '{target_name}' not found." if target_name else "No active graph found."
+                    )
+                uses_mp = bridge._graph_uses_master_page(op, gp)
+                warnings: list[str] = []
+                if uses_mp:
+                    msg = (
+                        f"Graph '{gp.name}' uses Master Page elements; OriginLab does not support "
+                        "OLE embedding for Master Page graphs. Consider PNG export fallback."
+                    )
+                    if norm_fallback == "error":
+                        return {"ok": False, "error": msg, "uses_master_page": True, "graph": gp.name}
+                    warnings.append(msg)
+                gp.copy_page("OLE", ratio=bound_ratio)
+                payload: dict[str, Any] = {
+                    "ok": True,
+                    "mode": "clipboard",
+                    "graph": gp.name,
+                    "long_name": gp.lname,
+                    "format": "OLE",
+                    "ratio": bound_ratio,
+                    "uses_master_page": uses_mp,
+                }
+                if warnings:
+                    payload["warnings"] = warnings
+                return payload
+            finally:
+                gp = None
+                gc.collect()
 
         return bridge.run_serialized("export_to_powerpoint", _clip_fn, timeout=timeout or 30.0)
 
@@ -371,62 +418,70 @@ def send_graphs_to_powerpoint(
         cleaned_graphs = None
 
     def _op_fn() -> dict[str, Any]:
-        op = bridge._attach_existing_origin()
-
-        if cleaned_graphs is not None:
-            target_gps: list[Any] = []
-            for name in cleaned_graphs:
-                gp = op.find_graph(name)
-                if gp is None:
-                    raise ValueError(f"Graph '{name}' not found in OriginPro.")
-                target_gps.append(gp)
-        else:
-            target_gps = list(op.pages("g"))[:MAX_POWERPOINT_GRAPHS]
-            if not target_gps:
-                raise ValueError("No graphs found in the current OriginPro project.")
-
-        # Detect Master Page incompatibility upfront before launching PowerPoint
-        master_page_flags: dict[str, bool] = {}
-        warnings: list[str] = []
-        for gp in target_gps:
-            uses_mp = bridge._graph_uses_master_page(op, gp)
-            master_page_flags[gp.name] = uses_mp
-            if uses_mp:
-                msg = (
-                    f"Graph '{gp.name}' uses Master Page elements "
-                    "(unsupported by OriginLab OLE embedding)."
-                )
-                if norm_fallback == "error":
-                    return {
-                        "ok": False,
-                        "error": msg + " Use master_page_fallback='image' or 'skip'.",
-                        "graph": gp.name,
-                        "uses_master_page": True,
-                    }
-                warnings.append(msg)
-
+        target_gps: list[Any] = []
+        gp: Any = None
         ppt: Any = None
         pres: Any = None
         slide: Any = None
         shape: Any = None
+        old_shape: Any = None
+        title_shape: Any = None
+        existing_match: tuple[Any, Any, int] | None = None
         created_new_ppt = False
         backup_path_str = ""
-
-        # Check PowerPoint COM availability
         try:
-            ppt, created_new_ppt = _connect_powerpoint()
-        except Exception as exc:  # noqa: BLE001
-            return {
-                "ok": False,
-                "error": redact_paths(
-                    f"Microsoft PowerPoint is unavailable ({exc}). "
-                    "Use mode='clipboard' to copy a graph to the clipboard as an OLE object instead."
-                ),
-            }
+            op = bridge._attach_existing_origin()
 
-        try:
+            if cleaned_graphs is not None:
+                for name in cleaned_graphs:
+                    gp = op.find_graph(name)
+                    if gp is None:
+                        raise ValueError(f"Graph '{name}' not found in OriginPro.")
+                    target_gps.append(gp)
+                gp = None
+            else:
+                target_gps = list(op.pages("g"))[:MAX_POWERPOINT_GRAPHS]
+                if not target_gps:
+                    raise ValueError("No graphs found in the current OriginPro project.")
+
+            # Detect Master Page incompatibility upfront before launching PowerPoint
+            master_page_flags: dict[str, bool] = {}
+            warnings: list[str] = []
+            for gp in target_gps:
+                uses_mp = bridge._graph_uses_master_page(op, gp)
+                master_page_flags[gp.name] = uses_mp
+                if uses_mp:
+                    msg = (
+                        f"Graph '{gp.name}' uses Master Page elements "
+                        "(unsupported by OriginLab OLE embedding)."
+                    )
+                    if norm_fallback == "error":
+                        return {
+                            "ok": False,
+                            "error": msg + " Use master_page_fallback='image' or 'skip'.",
+                            "graph": gp.name,
+                            "uses_master_page": True,
+                        }
+                    warnings.append(msg)
+            gp = None
+
+            # Check PowerPoint COM availability
             try:
-                ppt.Visible = bool(visible)
+                ppt, created_new_ppt = _connect_powerpoint()
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "ok": False,
+                    "error": redact_paths(
+                        f"Microsoft PowerPoint is unavailable ({exc}). "
+                        "Use mode='clipboard' to copy a graph to the clipboard as an OLE object instead."
+                    ),
+                }
+
+            try:
+                if visible or keep_open:
+                    ppt.Visible = True
+                elif created_new_ppt:
+                    ppt.Visible = False
             except Exception:
                 pass
 
@@ -449,6 +504,7 @@ def send_graphs_to_powerpoint(
             slide_mapping: list[dict[str, Any]] = []
             layout = PP_LAYOUT_TITLE_ONLY if add_titles else PP_LAYOUT_BLANK
             next_insert_idx = int(slide_index) if slide_index is not None else None
+            explicit_title = slide_title.strip() if isinstance(slide_title, str) and slide_title.strip() else ""
 
             with tempfile.TemporaryDirectory(prefix="originpro_mcp_ppt_") as tmpdir_str:
                 tmpdir = Path(tmpdir_str)
@@ -460,6 +516,8 @@ def send_graphs_to_powerpoint(
 
                     use_image = uses_mp and norm_fallback == "image"
                     fmt_used = "PNG_fallback" if use_image else "OLE"
+                    desired_title = explicit_title or (getattr(gp, "lname", "") or gp.name)
+                    title_updated = False
 
                     # Check for existing tagged shape when update_existing=True
                     existing_match = _find_existing_graph_shape(pres, gp.name) if update_existing else None
@@ -476,7 +534,10 @@ def send_graphs_to_powerpoint(
                             old_shape.Delete()
                         except Exception:
                             pass
+                        old_shape = None
                         title_bottom = 0.0
+                        if update_titles and (add_titles or explicit_title):
+                            title_updated = _update_slide_title(slide, desired_title)
                     else:
                         total_slides = int(pres.Slides.Count)
                         if next_insert_idx is not None:
@@ -488,14 +549,15 @@ def send_graphs_to_powerpoint(
                         mapped_slide_idx = insert_at
 
                         title_bottom = 0.0
-                        if add_titles:
-                            title_text = getattr(gp, "lname", "") or gp.name
+                        if add_titles or explicit_title:
                             try:
                                 title_shape = slide.Shapes.Title
-                                title_shape.TextFrame.TextRange.Text = title_text
+                                title_shape.TextFrame.TextRange.Text = desired_title
                                 title_bottom = float(title_shape.Top) + float(title_shape.Height)
                             except Exception:
                                 title_bottom = 0.0
+                            finally:
+                                title_shape = None
 
                     if use_image:
                         png_path = _export_graph_fallback_png(op, gp, tmpdir, fallback_dpi)
@@ -528,14 +590,17 @@ def send_graphs_to_powerpoint(
 
                     _tag_shape(shape, gp.name)
                     exported.append(gp.name)
-                    slide_mapping.append(
-                        {
-                            "graph": gp.name,
-                            "slide_index": mapped_slide_idx,
-                            "format": fmt_used,
-                            "updated": saved_geom is not None,
-                        }
-                    )
+                    entry: dict[str, Any] = {
+                        "graph": gp.name,
+                        "slide_index": mapped_slide_idx,
+                        "format": fmt_used,
+                        "updated": saved_geom is not None,
+                    }
+                    if saved_geom is not None:
+                        entry["title_updated"] = title_updated
+                    slide_mapping.append(entry)
+                    existing_match = None
+                gp = None
 
             saved = False
             verified = False
@@ -569,6 +634,9 @@ def send_graphs_to_powerpoint(
                 "saved": saved,
                 "verified": verified if saved else None,
                 "format": "OLE" if not image_fallbacks else "OLE+PNG_fallback",
+                "powerpoint_launched": created_new_ppt,
+                "presentation_closed": not keep_open,
+                "powerpoint_closed": bool(not keep_open and created_new_ppt),
             }
             if saved:
                 result["file_size_bytes"] = file_size
@@ -584,18 +652,22 @@ def send_graphs_to_powerpoint(
                 result["warnings"] = warnings
             return result
         finally:
-            # Deterministic COM cleanup to prevent orphaned POWERPNT.EXE processes
-            should_close = (not visible) and created_new_ppt
-            if should_close and pres is not None:
+            # Deterministic COM cleanup to prevent orphaned POWERPNT.EXE / Origin processes
+            if not keep_open and pres is not None:
                 try:
                     pres.Close()
                 except Exception:
                     pass
-            if should_close and ppt is not None:
+            if not keep_open and created_new_ppt and ppt is not None:
                 try:
                     ppt.Quit()
                 except Exception:
                     pass
+            target_gps = []
+            gp = None
+            old_shape = None
+            existing_match = None
+            title_shape = None
             shape = None
             slide = None
             pres = None

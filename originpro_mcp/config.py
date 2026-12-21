@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 from pathlib import Path
@@ -28,13 +29,15 @@ _cli_profile_override: str | None = None
 ORIGIN_EXECUTABLE_NAMES = frozenset({"origin64.exe", "origin.exe"})
 
 
-def _env_float(name: str, default: float) -> float:
+def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
     raw = os.environ.get(name, "").strip()
     if not raw:
         return default
     try:
         val = float(raw)
-        return val if val > 0 else default
+        if not math.isfinite(val):
+            return default
+        return val if val >= minimum else default
     except ValueError:
         return default
 
@@ -61,7 +64,7 @@ DEFAULT_COMMAND_TIMEOUT_SECONDS = 25.0
 MIN_USER_TIMEOUT_SECONDS = 1.0
 MAX_USER_TIMEOUT_SECONDS = 600.0
 COMMAND_WORKER_LOCK_WAIT_SECONDS = 1.0
-COM_IDLE_DETACH_SECONDS = _env_float(ORIGIN_COM_IDLE_DETACH_ENV, 300.0)
+COM_IDLE_DETACH_SECONDS = _env_float(ORIGIN_COM_IDLE_DETACH_ENV, 0.0, minimum=0.0)
 
 MAX_LABTALK_BYTES = 16_000
 MAX_COLUMN_POINTS = 10_000
@@ -279,6 +282,10 @@ def find_origin_executable() -> Path | None:
     return candidates[0] if candidates else None
 
 
+def get_bundled_knowledge_dir() -> Path:
+    return repo_root() / "knowledge"
+
+
 def get_knowledge_dir() -> Path:
     override = os.environ.get(ORIGIN_KNOWLEDGE_DIR_ENV, "").strip()
     if override:
@@ -286,7 +293,7 @@ def get_knowledge_dir() -> Path:
     local_dir = repo_root() / ".local" / "knowledge"
     if (local_dir / "manifest.json").is_file():
         return local_dir
-    return repo_root() / "knowledge"
+    return get_bundled_knowledge_dir()
 
 
 def get_session_dir() -> Path:

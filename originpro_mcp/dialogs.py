@@ -107,6 +107,42 @@ def is_pid_alive(pid: int) -> bool:
         dll.kernel32.CloseHandle(handle)
 
 
+def list_process_pids(executable_names: frozenset[str]) -> list[int]:
+    """Return PIDs for running processes matching ``executable_names`` (lowercase)."""
+    dll = _windll()
+    if dll is None:
+        return []
+    targets = frozenset(name.lower() for name in executable_names)
+    if not targets:
+        return []
+
+    dll.kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    dll.kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    dll.kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    dll.kernel32.Process32FirstW.restype = wintypes.BOOL
+    dll.kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+    dll.kernel32.Process32NextW.restype = wintypes.BOOL
+
+    pids: list[int] = []
+    seen: set[int] = set()
+    snap = dll.kernel32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if snap and snap != _INVALID_HANDLE_VALUE:
+        try:
+            pe = _PROCESSENTRY32W()
+            pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            has_next = bool(dll.kernel32.Process32FirstW(snap, byref(pe)))
+            while has_next:
+                pid_val = int(pe.th32ProcessID)
+                exe_name = (pe.szExeFile or "").lower()
+                if pid_val > 0 and exe_name in targets and pid_val not in seen:
+                    seen.add(pid_val)
+                    pids.append(pid_val)
+                has_next = bool(dll.kernel32.Process32NextW(snap, byref(pe)))
+        finally:
+            dll.kernel32.CloseHandle(snap)
+    return pids
+
+
 def list_origin_processes() -> list[dict[str, Any]]:
     """Return running Origin64.exe / Origin.exe processes without touching COM.
 

@@ -271,6 +271,115 @@ class TestPowerPointExport(unittest.TestCase):
             self.assertIs(got_fallback, fallback_ppt)
             mock_dyn.assert_called_once_with("PowerPoint.Application")
 
+    def test_defaults_headless_slide_title_refresh_and_ppt_lifecycle(self) -> None:
+        import inspect
+
+        sig = inspect.signature(powerpoint.send_graphs_to_powerpoint)
+        self.assertIs(sig.parameters["visible"].default, False)
+        self.assertIs(sig.parameters["keep_open"].default, False)
+        self.assertIs(sig.parameters["update_titles"].default, True)
+
+        gp = _FakeGraph("Graph1", "Updated Graph Title")
+        gp.get_int = lambda _k: 0  # type: ignore[attr-defined]
+        gp.get_str = lambda _k: ""  # type: ignore[attr-defined]
+        fake_op = MagicMock()
+        fake_op.find_graph.return_value = gp
+
+        def _make_existing_pres(out_bytes: bytes = b"PK\x03\x04upd"):
+            old_shape = MagicMock(Left=40.0, Top=60.0, Width=500.0, Height=300.0)
+            old_shape.Tags.Item.return_value = "Graph1"
+            title_shape = _FakeShape(width=860.0, height=48.0, top=10.0)
+            title_shape.TextFrame.TextRange.Text = "Old Title"
+            new_shape = _FakeShape(width=500.0, height=300.0)
+            existing_slide = MagicMock()
+            existing_slide.Shapes.Count = 1
+            existing_slide.Shapes.HasTitle = True
+            existing_slide.Shapes.Title = title_shape
+            existing_slide.Shapes.side_effect = lambda _i: old_shape
+            existing_slide.Shapes.Paste.return_value = new_shape
+            pres = MagicMock()
+            pres.PageSetup.SlideWidth = 960.0
+            pres.PageSetup.SlideHeight = 540.0
+            pres.Slides.Count = 1
+            pres.Slides.side_effect = lambda _i: existing_slide
+            pres.SaveAs.side_effect = lambda p: Path(p).write_bytes(out_bytes)
+            return pres, title_shape
+
+        with tempfile.TemporaryDirectory() as tmp:
+            deck = Path(tmp) / "deck.pptx"
+            deck.write_bytes(b"PK\x03\x04init")
+
+            # 1. Spawned POWERPNT.EXE + update_existing refreshes title from gp.lname, closes & quits
+            pres1, title1 = _make_existing_pres()
+            ppt1 = MagicMock()
+            ppt1.Presentations.Open.return_value = pres1
+            with (
+                patch.object(bridge, "get_origin_dialogs", return_value=[]),
+                patch.object(bridge, "_attach_existing_origin", return_value=fake_op),
+                patch.object(powerpoint, "_list_powerpoint_pids", return_value=[]),
+                patch.object(powerpoint, "_dispatch_powerpoint", return_value=ppt1),
+            ):
+                res1 = powerpoint.send_graphs_to_powerpoint(
+                    graphs=["Graph1"], ppt_path=str(deck), update_existing=True
+                )
+            self.assertTrue(res1["ok"])
+            self.assertTrue(res1["powerpoint_launched"])
+            self.assertTrue(res1["presentation_closed"])
+            self.assertTrue(res1["powerpoint_closed"])
+            self.assertEqual(title1.TextFrame.TextRange.Text, "Updated Graph Title")
+            self.assertTrue(res1["slide_mapping"][0]["title_updated"])
+            pres1.Close.assert_called_once()
+            ppt1.Quit.assert_called_once()
+
+            # 2. Pre-existing POWERPNT.EXE + explicit slide_title closes presentation but NEVER quits PPT
+            pres2, title2 = _make_existing_pres()
+            ppt2 = MagicMock()
+            ppt2.Presentations.Open.return_value = pres2
+            with (
+                patch.object(bridge, "get_origin_dialogs", return_value=[]),
+                patch.object(bridge, "_attach_existing_origin", return_value=fake_op),
+                patch.object(powerpoint, "_list_powerpoint_pids", return_value=[4242]),
+                patch.object(powerpoint, "_dispatch_powerpoint", return_value=ppt2),
+            ):
+                res2 = powerpoint.send_graphs_to_powerpoint(
+                    graphs=["Graph1"],
+                    ppt_path=str(deck),
+                    update_existing=True,
+                    slide_title="Custom Refreshed Title",
+                )
+            self.assertTrue(res2["ok"])
+            self.assertFalse(res2["powerpoint_launched"])
+            self.assertTrue(res2["presentation_closed"])
+            self.assertFalse(res2["powerpoint_closed"])
+            self.assertEqual(title2.TextFrame.TextRange.Text, "Custom Refreshed Title")
+            pres2.Close.assert_called_once()
+            ppt2.Quit.assert_not_called()
+
+            # 3. update_titles=False + keep_open=True preserves title and leaves deck/PPT open
+            pres3, title3 = _make_existing_pres()
+            ppt3 = MagicMock()
+            ppt3.Presentations.Open.return_value = pres3
+            with (
+                patch.object(bridge, "get_origin_dialogs", return_value=[]),
+                patch.object(bridge, "_attach_existing_origin", return_value=fake_op),
+                patch.object(powerpoint, "_list_powerpoint_pids", return_value=[]),
+                patch.object(powerpoint, "_dispatch_powerpoint", return_value=ppt3),
+            ):
+                res3 = powerpoint.send_graphs_to_powerpoint(
+                    graphs=["Graph1"],
+                    ppt_path=str(deck),
+                    update_existing=True,
+                    update_titles=False,
+                    keep_open=True,
+                )
+            self.assertTrue(res3["ok"])
+            self.assertFalse(res3["presentation_closed"])
+            self.assertFalse(res3["powerpoint_closed"])
+            self.assertEqual(title3.TextFrame.TextRange.Text, "Old Title")
+            self.assertFalse(res3["slide_mapping"][0]["title_updated"])
+            pres3.Close.assert_not_called()
+            ppt3.Quit.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
