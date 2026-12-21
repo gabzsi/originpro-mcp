@@ -462,20 +462,17 @@ class TestKnowledge(unittest.TestCase):
             self.assertTrue(read_res["content"].startswith("Specialized targeted paragraph"))
 
     def test_bundled_knowledge_manifest_and_guides_verify(self) -> None:
-        curated_dir = knowledge.get_knowledge_dir()
-        listed_guides = knowledge.list_documents(collection="guides")
+        repo_knowledge = Path(__file__).resolve().parent.parent / "knowledge"
+        listed_guides = knowledge.list_documents(collection="guides", knowledge_dir=repo_knowledge)
         self.assertTrue(listed_guides["ok"], listed_guides.get("error"))
-        self.assertEqual(listed_guides["count"], 5)
+        self.assertEqual(listed_guides["count"], 6)
 
-        listed_all = knowledge.list_documents()
+        listed_all = knowledge.list_documents(knowledge_dir=repo_knowledge)
         self.assertTrue(listed_all["ok"], listed_all.get("error"))
-        if curated_dir.name == "knowledge" and curated_dir.parent.name != ".local":
-            self.assertEqual(listed_all["count"], 5)
-        else:
-            self.assertGreaterEqual(listed_all["count"], 5)
+        self.assertEqual(listed_all["count"], 6)
 
         for doc in listed_guides["documents"]:
-            read_res = knowledge.read_document(doc["document_id"])
+            read_res = knowledge.read_document(doc["document_id"], knowledge_dir=repo_knowledge)
             self.assertTrue(read_res["ok"], f"{doc['document_id']}: {read_res.get('error')}")
             self.assertGreater(read_res["total_chars"], 100)
 

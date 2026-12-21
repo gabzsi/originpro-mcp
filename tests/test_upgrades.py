@@ -186,6 +186,46 @@ class TestBatchedWorkflowsAndVerification(unittest.TestCase):
             self.assertIn("details", rep_res)
             mock_nl.report.assert_called_once()
 
+    def test_batch_analyze_report_free_summary_and_plot(self) -> None:
+        mock_op = MagicMock()
+        mock_op.po = True
+        mock_wb = MagicMock()
+        mock_wb.name = "Book1"
+        mock_wks = MagicMock()
+        mock_wks.name = "Sheet1"
+        mock_wks.cols = 3
+        mock_wks.get_book.return_value = mock_wb
+        mock_wks.to_list.return_value = [1.0, 2.0, 3.0]
+        mock_wb.__getitem__.return_value = mock_wks
+        mock_op.find_book.return_value = mock_wb
+
+        mock_nl = MagicMock()
+        mock_nl.result.return_value = {"y0": 0.5, "e_y0": 0.05, "cod": 0.995, "fitstatus": 100}
+        mock_op.NLFit.return_value = mock_nl
+
+        mock_gp = MagicMock()
+        mock_gp.name = "Graph1"
+        mock_gl = MagicMock()
+        mock_gl.plot_list.return_value = [MagicMock(), MagicMock()]
+        mock_gl.label.return_value = None
+        mock_gp.__getitem__.return_value = mock_gl
+        mock_op.new_graph.return_value = mock_gp
+
+        p1, p2, p3, p4 = self._mock_op_ctx(mock_op)
+        with p1, p2, p3, p4:
+            res = bridge.batch_analyze(
+                book="Book1",
+                fit_model="Gauss",
+                plot=True,
+                preset="acs_single",
+            )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["datasets_count"], 2)
+        self.assertEqual(len(res["results"]), 2)
+        self.assertFalse(res["report_created"])
+        self.assertEqual(res["graph"], "Graph1")
+        mock_nl.report.assert_not_called()
+
     def test_capture_graph_preview_vs_publication_and_overwrite_policy(self) -> None:
         mock_op = MagicMock()
         mock_op.po = True
