@@ -94,6 +94,28 @@
       ],
       "summary": "Project Explorer folders, .opju vs .opj formats, X/Y/Z/E/L column designations, and L/U/C/F/P worksheet label rows.",
       "sha256": "cd1a97490698c59462886d1a4bf7aaf0212f52fc7a8890c6d4d95ab603354206"
+    },
+    {
+      "document_id": "origin_labtalk_quirks",
+      "title": "OriginPro and LabTalk Curated Quirks Guide",
+      "collection": "guides",
+      "path": "curated/origin_labtalk_quirks.md",
+      "tags": [
+        "quirks",
+        "pitfalls",
+        "traps",
+        "legend",
+        "plotxy",
+        "expgraph",
+        "ole",
+        "master-page",
+        "speed-mode",
+        "nlfit",
+        "sta",
+        "com"
+      ],
+      "summary": "11 high-signal OriginPro/LabTalk traps: legend coords, plotxy brackets, bar axis swap, -w vs -wp, -pfp/-pfc, sticky expGraph, Master Page OLE, Speed Mode, report-free NLFit, overwrite flags, and STA COM.",
+      "sha256": "9cc85c0187ca2f08cac50deb55ed7bd7827661998807d0bc93b1eccbf7509300"
     }
   ]
 }

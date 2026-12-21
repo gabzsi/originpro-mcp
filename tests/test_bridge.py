@@ -23,7 +23,7 @@ def _make_mock_op() -> MagicMock:
         "%G": "demo.opju",
         "__mcp_notes$": "Notes1|Notes2|",
     }.get(s, "str_val")
-    op.lt_float.return_value = 42.5
+    op.lt_float.side_effect = lambda name: 1.0 if name == "__mcp_sentinel" else 42.5
     op.lt_exec.return_value = True
     op.pe.search.return_value = "/Folder1"
     op.path.side_effect = lambda k: f"C:\\Origin\\{k}"

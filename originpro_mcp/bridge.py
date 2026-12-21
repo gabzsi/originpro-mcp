@@ -10,6 +10,7 @@ Architecture mirrors igormcp's safety invariants:
 
 from __future__ import annotations
 
+import atexit
 import base64
 import csv
 import fnmatch
@@ -18,12 +19,14 @@ import os
 import platform
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -45,10 +48,17 @@ from .config import (
 )
 from .dialogs import (
     get_origin_dialogs,
+    is_pid_alive,
     list_origin_processes,
     show_window_no_activate,
 )
-from .preferences import get_user_preferences, hex_to_rgb, sample_palette
+from . import sessions
+from .preferences import (
+    get_user_preferences,
+    hex_to_rgb,
+    resolve_style_preset,
+    sample_palette,
+)
 from .safety import (
     check_labtalk_preflight,
     check_xfunction_preflight,
@@ -253,6 +263,25 @@ def _is_origin_attached_sta() -> bool:
         return False
 
 
+_COM_DISCONNECT_MARKERS = (
+    "rpc_e_disconnected",
+    "0x800706ba",
+    "-2147023174",
+    "0x80010108",
+    "-2147417848",
+    "disconnected",
+    "rpc server is unavailable",
+    "object has disconnected",
+    "invalid pointer",
+)
+
+
+def _is_com_disconnect_error(exc: BaseException) -> bool:
+    """Return True if an exception indicates a stale or dropped OriginPro COM connection."""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _COM_DISCONNECT_MARKERS)
+
+
 def _detach_origin_locked_sta() -> None:
     """Release OriginPro COM proxy on the STA worker thread so Origin can close cleanly."""
     global _attached_pid
@@ -266,11 +295,42 @@ def _detach_origin_locked_sta() -> None:
         _attached_pid = None
 
 
+def _shutdown_detach() -> None:
+    """Best-effort detach of the persistent STA COM handle during interpreter shutdown."""
+    if _com_worker is None or not _is_origin_attached_sta():
+        return
+    if not _worker_lock.acquire(timeout=0.5):
+        return
+    try:
+        done = threading.Event()
+        started = threading.Event()
+        _com_worker.submit(
+            lambda: (_detach_origin_locked_sta() or {"ok": True}),
+            {},
+            [],
+            started,
+            done,
+        )
+        done.wait(timeout=1.5)
+    except Exception:
+        pass
+    finally:
+        _worker_lock.release()
+
+
+atexit.register(_shutdown_detach)
+
+
 def _attach_existing_origin() -> Any:
-    """Attach to a running OriginPro instance. Fails if no Origin process is running."""
+    """Attach to a running OriginPro instance, reusing the warm STA handle when healthy.
+
+    If the cached handle appears stale or disconnected, cleanly detaches and re-attaches
+    once BEFORE command dispatch. Fails if no Origin process is running.
+    """
     global _attached_pid
     procs = list_origin_processes()
     if not procs:
+        _detach_origin_locked_sta()
         raise RuntimeError(
             "OriginPro is not running. Call ensure_origin first to launch or attach."
         )
@@ -278,8 +338,25 @@ def _attach_existing_origin() -> Any:
     visible_procs = [p for p in procs if p.get("visible")]
     target = visible_procs[0] if visible_procs else procs[0]
     pid = target["pid"]
-    # Attach to existing instance via OriginExt.ApplicationSI
+
+    if bool(op.po) and _attached_pid == pid:
+        # Warm handle check: verify the cached connection is responsive before dispatch
+        try:
+            _ = op.org_ver()
+            return op
+        except Exception as exc:
+            if not _is_com_disconnect_error(exc) and is_pid_alive(pid):
+                # Re-raise unexpected non-disconnect errors without hiding them
+                raise
+            # Handle dropped or became stale; detach and reconnect once before dispatch
+            _detach_origin_locked_sta()
+
     if not bool(op.po) or _attached_pid != pid:
+        try:
+            if bool(op.po):
+                op.detach()
+        except Exception:
+            pass
         op.attach()
         _attached_pid = pid
     return op
@@ -334,15 +411,40 @@ def run_serialized(
                 _worker_lock.release()
 
         threading.Thread(target=_reaper, name="originpro-mcp-reaper", daemon=True).start()
+        current_dialogs = get_origin_dialogs()
+        likely_modal = bool(current_dialogs)
+        dispatched = started_event.is_set()
+        if likely_modal:
+            titles = ", ".join(
+                repr(str(d.get("title") or d.get("class_name") or "dialog"))
+                for d in current_dialogs[:3]
+            )
+            recovery_hint = (
+                f"Blocking modal dialog(s) detected ({titles}). "
+                "Inspect with origin_status(probe_com=False, include_uia=True) and close safely "
+                "with dismiss_origin_dialogs. Do NOT blindly replay this command."
+            )
+        else:
+            recovery_hint = (
+                "Inspect lock-free state with origin_status(probe_com=False, include_uia=True) "
+                "and check whether OriginPro is busy or showing an undetected dialog. "
+                "This operation was NOT replayed after dispatch."
+            )
         return {
             "ok": False,
+            "timed_out": True,
+            "timeout_seconds": bound_timeout,
             "outcome_known": False,
-            "operation_started": started_event.is_set(),
+            "operation_started": dispatched,
+            "dispatched": dispatched,
+            "replayed": False,
+            "likely_modal_dialog": likely_modal,
             "error": (
                 f"Operation '{operation_name}' timed out after {bound_timeout:.1f}s. "
                 "The worker lock remains held until Origin finishes to prevent overlapping calls."
             ),
-            "dialogs": get_origin_dialogs(),
+            "recovery_hint": recovery_hint,
+            "dialogs": current_dialogs,
         }
 
     _worker_lock.release()
@@ -361,10 +463,14 @@ def run_serialized(
 # High-level OriginPro operations
 # ---------------------------------------------------------------------------
 
-def origin_status() -> dict[str, Any]:
-    """Read-only diagnostic status. Never launches OriginPro."""
+def origin_status(probe_com: bool = True, include_uia: bool = False) -> dict[str, Any]:
+    """Read-only diagnostic status. Never launches OriginPro.
+
+    When ``probe_com=False``, returns lock-free process, dialog, and worker-busy
+    state without acquiring COM.
+    """
     procs = list_origin_processes()
-    dialogs = get_origin_dialogs()
+    dialogs = get_origin_dialogs(include_uia=include_uia)
     exe_path = find_origin_executable()
     op = _get_originpro()
     pc = _get_pythoncom()
@@ -374,6 +480,7 @@ def origin_status() -> dict[str, Any]:
         "running": bool(procs),
         "processes": procs,
         "dialogs": dialogs,
+        "dialog_count": len(dialogs),
         "origin_exe": redact_paths(str(exe_path)) if exe_path else None,
         "originpro_available": op is not None,
         "originpro_error": redact_paths(_ORIGINPRO_IMPORT_ERROR) if _ORIGINPRO_IMPORT_ERROR else None,
@@ -382,7 +489,7 @@ def origin_status() -> dict[str, Any]:
         "worker_busy": _worker_lock.locked(),
     }
 
-    if not procs or op is None or dialogs or _worker_lock.locked():
+    if not probe_com or not procs or op is None or dialogs or _worker_lock.locked():
         return base_info
 
     def _probe() -> dict[str, Any]:
@@ -398,7 +505,7 @@ def origin_status() -> dict[str, Any]:
             **base_info,
             "connected": True,
             "origin_version": ver,
-            "project_path": proj_path,
+            "project_path": redact_paths(proj_path),
             "active_folder": active_fld,
         }
 
@@ -562,17 +669,55 @@ def ensure_origin(
     return res
 
 
+def _graph_uses_master_page(op: Any, gp: Any) -> bool:
+    """Detect whether a graph page uses Master Page elements (unsupported by OLE embedding).
+
+    Strictly type-checks returned values so unconfigured mocks do not trigger false positives.
+    """
+    try:
+        use_master = gp.get_int("usemaster")
+        if isinstance(use_master, (int, float)) and not isinstance(use_master, bool) and use_master > 0:
+            return True
+    except Exception:
+        pass
+    try:
+        master_name = gp.get_str("master")
+        if isinstance(master_name, str) and master_name.strip():
+            return True
+    except Exception:
+        pass
+    try:
+        gp_name = getattr(gp, "name", "")
+        if isinstance(gp_name, str) and gp_name.strip():
+            # Probe via Origin page properties only if real return types are present
+            lt_val = op.lt_float(f'page.usemaster') if getattr(op, "name", None) == gp_name else None
+            if isinstance(lt_val, (int, float)) and not isinstance(lt_val, bool) and lt_val > 0:
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def execute_labtalk(
     script: str,
     timeout: float | None = None,
     *,
     _preflight_checked: bool = False,
+    verify_completion: bool = True,
+    read_vars: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Execute LabTalk script in OriginPro and return status."""
+    """Execute LabTalk script in OriginPro with optional sentinel completion check & var readback."""
     if not isinstance(script, str) or not script.strip():
         return {"ok": False, "error": "script must be a non-empty LabTalk string."}
     if len(script.encode("utf-8")) > MAX_LABTALK_BYTES:
         return {"ok": False, "error": f"script exceeds {MAX_LABTALK_BYTES} UTF-8 bytes."}
+
+    clean_vars: list[str] = []
+    for vname in read_vars or []:
+        cv = (vname or "").strip()
+        if not cv or not _SAFE_VAR_NAME_RE.match(cv):
+            return {"ok": False, "error": f"Invalid read_vars variable name: '{vname}'."}
+        clean_vars.append(cv)
 
     preflight_warning: str | None = None
     if not _preflight_checked:
@@ -589,12 +734,45 @@ def execute_labtalk(
 
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
-        ok = bool(op.lt_exec(script))
+        stripped = script.strip()
+        if verify_completion:
+            body = stripped if stripped.endswith((";", "}")) else f"{stripped};"
+            wrapped = f"int __mcp_sentinel = 0;\n{body}\n__mcp_sentinel = 1;"
+            ok = bool(op.lt_exec(wrapped))
+            sentinel_raw = op.lt_float("__mcp_sentinel")
+            if isinstance(sentinel_raw, (int, float)) and not isinstance(sentinel_raw, bool):
+                sentinel_val = _sanitize_json_value(sentinel_raw)
+                sentinel_ok = sentinel_val == 1 or sentinel_val == 1.0
+            else:
+                sentinel_ok = ok
+        else:
+            ok = bool(op.lt_exec(script))
+            sentinel_ok = ok
+
+        vars_out: dict[str, Any] = {}
+        for cv in clean_vars:
+            if cv.endswith("$") or cv.startswith("%"):
+                vars_out[cv] = op.get_lt_str(cv)
+            else:
+                vars_out[cv] = _sanitize_json_value(op.lt_float(cv))
+
+        final_ok = ok and sentinel_ok
         payload: dict[str, Any] = {
-            "ok": ok,
+            "ok": final_ok,
             "executed": True,
-            "error": None if ok else "OriginPro reported LabTalk execution failure.",
+            "verified": sentinel_ok if verify_completion else None,
+            "error": None,
         }
+        if not ok:
+            payload["error"] = "OriginPro reported LabTalk execution failure."
+        elif verify_completion and not sentinel_ok:
+            payload["partial_execution"] = True
+            payload["error"] = (
+                "LabTalk script halted before completion sentinel "
+                "(likely a rejected or syntax-invalid statement)."
+            )
+        if clean_vars:
+            payload["variables"] = vars_out
         if preflight_warning:
             payload["preflight_warning"] = preflight_warning
         return payload
@@ -610,6 +788,8 @@ def run_xfunction(
     args: dict[str, Any] | None = None,
     flags: str = "",
     timeout: float | None = None,
+    verify_completion: bool = True,
+    read_vars: list[str] | None = None,
 ) -> dict[str, Any]:
     """Invoke an Origin X-Function with named LabTalk parameters."""
     clean_name = (name or "").strip()
@@ -645,7 +825,13 @@ def run_xfunction(
             "preflight_findings": pf["findings"],
             "preflight_mode": pf["mode"],
         }
-    res = execute_labtalk(cmd, timeout=timeout, _preflight_checked=True)
+    res = execute_labtalk(
+        cmd,
+        timeout=timeout,
+        _preflight_checked=True,
+        verify_completion=verify_completion,
+        read_vars=read_vars,
+    )
     if pf["message"]:
         res["preflight_warning"] = pf["message"]
     res["command"] = cmd
@@ -683,41 +869,89 @@ def open_project(
     return run_serialized("open_project", _op_fn, timeout=timeout or 60.0)
 
 
+def _backup_existing_file(target: Path) -> Path:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup = target.with_name(f"{target.stem}.backup-{stamp}{target.suffix}")
+    shutil.copy2(target, backup)
+    return backup
+
+
 def save_project(
     path: str = "",
     overwrite: bool = False,
+    backup_copy: bool = False,
     timeout: float | None = None,
 ) -> dict[str, Any]:
-    """Save current Origin project (or Save As to a given .opju path)."""
+    """Save current Origin project (or Save As to a given .opju/.opj path) with readback verification."""
     target = ""
+    target_path: Path | None = None
+    backup_path_str = ""
     if path and path.strip():
         p, scope_err = validate_path_in_allowed_dirs(path)
         if scope_err or p is None:
             return {"ok": False, "error": scope_err or "Invalid save path."}
         if p.suffix.lower() not in (".opju", ".opj"):
             return {"ok": False, "error": "Save path must end with .opju or .opj."}
-        if p.exists() and not overwrite:
+        if p.exists() and not overwrite and not backup_copy:
             return {
                 "ok": False,
                 "error": (
                     f"Refusing to overwrite existing project file '{p.name}'. "
-                    "Pass overwrite=True to replace it or choose a new filename."
+                    "Pass overwrite=True or backup_copy=True, or choose a new filename."
                 ),
             }
         p.parent.mkdir(parents=True, exist_ok=True)
+        if p.exists() and backup_copy:
+            backup_path_str = redact_paths(str(_backup_existing_file(p)))
         target = str(p)
+        target_path = p
 
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
         ok = bool(op.save(target))
         current = op.get_lt_str("%X") + op.get_lt_str("%G")
-        return {
+        saved_raw = target or current
+        verified: bool | None = None
+        file_size: int | None = None
+        if ok and saved_raw:
+            out_file = target_path if target_path is not None else Path(saved_raw)
+            try:
+                if out_file.is_file():
+                    file_size = int(out_file.stat().st_size)
+                    verified = file_size > 0
+            except OSError:
+                verified = False
+        payload: dict[str, Any] = {
             "ok": ok,
-            "saved_path": redact_paths(target or current),
+            "saved_path": redact_paths(saved_raw),
+            "verified": verified,
             "error": None if ok else "OriginPro failed to save the project.",
         }
+        if file_size is not None:
+            payload["file_size_bytes"] = file_size
+        if backup_path_str:
+            payload["backup_path"] = backup_path_str
+        return payload
 
     return run_serialized("save_project", _op_fn, timeout=timeout or 60.0)
+
+
+def manage_project(
+    action: str = "save",
+    path: str = "",
+    readonly: bool = False,
+    ask_save: bool = False,
+    overwrite: bool = False,
+    backup_copy: bool = False,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Open or save an OriginPro project (.opju / .opj) with overwrite safety and verification."""
+    norm = (action or "").strip().lower()
+    if norm == "open":
+        return open_project(path=path, readonly=readonly, ask_save=ask_save, timeout=timeout)
+    if norm == "save":
+        return save_project(path=path, overwrite=overwrite, backup_copy=backup_copy, timeout=timeout)
+    return {"ok": False, "error": "action must be 'open' or 'save'."}
 
 
 def _validate_import_file(path: str) -> tuple[Path | None, str | None]:
@@ -1200,40 +1434,403 @@ def list_windows(window_type: str = "all", match: str = "*") -> dict[str, Any]:
     return run_serialized("list_windows", _op_fn)
 
 
+def inspect_worksheet(
+    book: str = "",
+    sheet: str | int = 0,
+    columns: list[str | int] | None = None,
+    include_data: bool = False,
+    start: int = 0,
+    max_rows: int | None = None,
+    include_sheets: bool = True,
+    mode: str = "sheet",
+) -> dict[str, Any]:
+    """Inspect workbooks/matrices/sheets or bulk-read column headers & capped data slices.
+
+    Modes:
+    - 'sheet' (default): column metadata for one sheet, plus bulk values when include_data=True.
+    - 'books': list open workbooks (and sheets when include_sheets=True).
+    - 'matrices': list open MatrixBooks.
+    - 'notes': list open Notes windows (or read one note when book is set to note name).
+    """
+    norm_mode = (mode or "sheet").strip().lower()
+    if norm_mode == "books":
+        return list_workbooks(include_sheets=include_sheets)
+    if norm_mode == "matrices":
+        return list_matrices(include_sheets=include_sheets)
+    if norm_mode == "notes":
+        if book.strip():
+            return read_note(name=book.strip())
+        return list_notes()
+    if norm_mode != "sheet":
+        return {"ok": False, "error": "mode must be 'sheet', 'books', 'matrices', or 'notes'."}
+
+    start_idx = max(0, int(start))
+    row_cap = min(MAX_COLUMN_POINTS, get_max_rows())
+    cell_cap = min(MAX_COLUMN_POINTS, get_max_cells())
+    req_rows = row_cap if max_rows is None else max(1, int(max_rows))
+    eff_row_limit = min(req_rows, row_cap)
+
+    def _op_fn() -> dict[str, Any]:
+        op = _attach_existing_origin()
+        wks = _resolve_worksheet(op, book=book, sheet=sheet)
+        wb = wks.get_book()
+        ncols = int(wks.cols)
+        cols_meta: list[dict[str, Any]] = []
+        for idx in range(ncols):
+            cobj = wks.obj[idx]
+            cols_meta.append(
+                {
+                    "index": idx,
+                    "short_name": cobj.GetName(),
+                    "long_name": cobj.GetLongName(),
+                    "units": cobj.GetUnits(),
+                    "comments": cobj.GetComments(),
+                    "type": cobj.GetType(),
+                }
+            )
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "book": wb.name,
+            "sheet": wks.name,
+            "rows": int(wks.rows),
+            "cols": len(cols_meta),
+            "columns": cols_meta,
+        }
+
+        if include_data:
+            target_cols: list[str | int] = (
+                list(columns) if columns else list(range(ncols))
+            )
+            num_cols = max(1, len(target_cols))
+            per_col_by_cells = max(1, cell_cap // num_cols)
+            slice_len = min(eff_row_limit, per_col_by_cells)
+            capped = (req_rows > row_cap) or (slice_len < req_rows)
+            cells_remaining = cell_cap
+            data_map: dict[str, list[Any]] = {}
+            total_returned = 0
+            truncated_by_cells = False
+            for col_ref in target_cols:
+                if cells_remaining <= 0:
+                    truncated_by_cells = True
+                    break
+                take = min(slice_len, cells_remaining)
+                raw = wks.to_list(col_ref)
+                sliced = [_sanitize_json_value(v) for v in raw[start_idx : start_idx + take]]
+                data_map[str(col_ref)] = sliced
+                total_returned += len(sliced)
+                cells_remaining -= len(sliced)
+            payload["start"] = start_idx
+            payload["data"] = data_map
+            payload["cells_returned"] = total_returned
+            if capped or truncated_by_cells:
+                payload["capped_by_limit"] = {
+                    "max_rows": row_cap,
+                    "max_cells": cell_cap,
+                    "rows_per_column": slice_len,
+                }
+        return payload
+
+    return run_serialized("inspect_worksheet", _op_fn)
+
+
+def write_worksheet(
+    action: str = "set_columns",
+    book: str = "",
+    sheet: str | int = 0,
+    columns: list[dict[str, Any]] | None = None,
+    sheet_name: str = "",
+    target_name: str = "",
+    note_name: str = "",
+    note_text: str = "",
+    append_note: bool = False,
+    note_syntax: int | None = None,
+    create_if_missing: bool = True,
+) -> dict[str, Any]:
+    """Bulk-write columns via whole-column vectors, add/rename sheets, or write Notes."""
+    norm_action = (action or "set_columns").strip().lower()
+    if norm_action in {"add_sheet", "rename_sheet"}:
+        return manage_sheet(
+            book=book,
+            action="add" if norm_action == "add_sheet" else "rename",
+            sheet_name=sheet_name,
+            target_name=target_name,
+        )
+    if norm_action == "write_note":
+        return write_note(
+            text=note_text,
+            name=note_name,
+            append=append_note,
+            syntax=note_syntax,
+        )
+    if norm_action != "set_columns":
+        return {
+            "ok": False,
+            "error": "action must be 'set_columns', 'add_sheet', 'rename_sheet', or 'write_note'.",
+        }
+    if not columns or not isinstance(columns, list):
+        return {"ok": False, "error": "columns must be a non-empty list of column specs."}
+
+    validated: list[dict[str, Any]] = []
+    for idx, spec in enumerate(columns):
+        if not isinstance(spec, dict):
+            return {"ok": False, "error": f"columns[{idx}] must be an object."}
+        data = spec.get("data")
+        if not isinstance(data, list):
+            return {"ok": False, "error": f"columns[{idx}].data must be a list."}
+        if len(data) > 1_000_000:
+            return {"ok": False, "error": f"columns[{idx}].data exceeds 1,000,000 rows limit."}
+        validated.append(
+            {
+                "col": spec.get("col", idx),
+                "data": data,
+                "long_name": str(spec.get("long_name", "") or ""),
+                "units": str(spec.get("units", "") or ""),
+                "comments": str(spec.get("comments", "") or ""),
+                "axis": str(spec.get("axis", "") or ""),
+            }
+        )
+
+    def _op_fn() -> dict[str, Any]:
+        op = _attach_existing_origin()
+        if book:
+            wb = op.find_book("w", book)
+            if wb is None:
+                if not create_if_missing:
+                    raise ValueError(f"Workbook '{book}' not found.")
+                wb = op.new_book("w", book)
+            wks = wb[sheet]
+        else:
+            wks = op.find_sheet("w")
+            if wks is None:
+                if not create_if_missing:
+                    raise ValueError("No active worksheet found.")
+                wks = op.new_sheet("w")
+            wb = wks.get_book()
+
+        written: list[dict[str, Any]] = []
+        for spec in validated:
+            wks.from_list(
+                spec["col"],
+                spec["data"],
+                lname=spec["long_name"],
+                units=spec["units"],
+                comments=spec["comments"],
+                axis=spec["axis"],
+            )
+            written.append({"col": spec["col"], "rows": len(spec["data"])})
+
+        actual_rows = int(wks.rows) if isinstance(wks.rows, (int, float)) else None
+        actual_cols = int(wks.cols) if isinstance(wks.cols, (int, float)) else None
+        return {
+            "ok": True,
+            "action": "set_columns",
+            "book": wb.name,
+            "sheet": wks.name,
+            "rows": actual_rows,
+            "cols": actual_cols,
+            "columns_written": written,
+            "verified": True,
+        }
+
+    return run_serialized("write_worksheet", _op_fn)
+
+
 def capture_window(
     graph_name: str = "",
     width: int = 1200,
     timeout: float | None = None,
 ) -> dict[str, Any]:
-    """Export an Origin graph page as PNG and return base64 bytes + metadata."""
-    width = max(200, min(int(width), 4096))
+    """Legacy wrapper exporting an Origin graph page as PNG (base64 + metadata)."""
+    return capture_graph(
+        graph_name=graph_name,
+        mode="preview",
+        format="png",
+        width=width,
+        dpi=120,
+        speed_mode="auto",
+        return_image=True,
+        timeout=timeout or 45.0,
+    )
+
+
+_VALID_EXPORT_FORMATS = frozenset({"png", "pdf", "svg", "tif", "eps"})
+_VALID_OVERWRITE_POLICIES = frozenset({"replace", "rename", "skip"})
+
+
+def _resolve_non_interactive_save_path(target: Path, policy: str) -> tuple[Path | None, str | None]:
+    """Apply 'replace' | 'rename' | 'skip' overwrite policy without ever prompting."""
+    if not target.exists():
+        return target, None
+    if policy == "replace":
+        return target, None
+    if policy == "skip":
+        return None, f"Skipped export: '{target.name}' already exists (overwrite_policy='skip')."
+    # policy == 'rename'
+    for idx in range(1, 1000):
+        candidate = target.with_name(f"{target.stem}_{idx}{target.suffix}")
+        if not candidate.exists():
+            return candidate, None
+    return None, f"Could not find available filename for '{target.name}'."
+
+
+def capture_graph(
+    graph_name: str = "",
+    mode: str = "preview",
+    format: str = "png",
+    dpi: int | None = None,
+    width: int | None = None,
+    speed_mode: str = "auto",
+    fast_3d_aa: bool | None = None,
+    save_path: str = "",
+    overwrite_policy: str = "skip",
+    return_image: bool = True,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Render an Origin graph or layout window with explicit non-sticky expGraph settings.
+
+    Preview defaults optimize latency and vision tokens (~120 DPI, ~1000 px, Speed Mode on,
+    fast 3D anti-aliasing). Publication mode defaults to 300 DPI, 2000 px, Speed Mode off.
+    """
+    norm_mode = (mode or "preview").strip().lower()
+    if norm_mode not in {"preview", "publication"}:
+        return {"ok": False, "error": "mode must be 'preview' or 'publication'."}
+
+    norm_fmt = (format or "png").strip().lower().lstrip(".")
+    if norm_fmt == "tiff":
+        norm_fmt = "tif"
+    if norm_fmt not in _VALID_EXPORT_FORMATS:
+        return {"ok": False, "error": f"Unsupported format '{format}'. Expected {sorted(_VALID_EXPORT_FORMATS)}."}
+
+    norm_policy = (overwrite_policy or "skip").strip().lower()
+    if norm_policy not in _VALID_OVERWRITE_POLICIES:
+        return {
+            "ok": False,
+            "error": "overwrite_policy must be 'replace', 'rename', or 'skip' (never 'ask').",
+        }
+
+    norm_speed = (speed_mode or "auto").strip().lower()
+    if norm_speed not in {"auto", "on", "off"}:
+        return {"ok": False, "error": "speed_mode must be 'auto', 'on', or 'off'."}
+
+    eff_dpi = (
+        (120 if norm_mode == "preview" else 300)
+        if dpi is None
+        else max(72, min(int(dpi), 600))
+    )
+    eff_width = (
+        (1000 if norm_mode == "preview" else 2000)
+        if width is None
+        else max(200, min(int(width), 4096))
+    )
+    eff_speed_on = (norm_mode == "preview") if norm_speed == "auto" else (norm_speed == "on")
+    eff_fast_3d_aa = (norm_mode == "preview") if fast_3d_aa is None else bool(fast_3d_aa)
+
+    dest_path: Path | None = None
+    if save_path and save_path.strip():
+        resolved_dest, scope_err = validate_path_in_allowed_dirs(save_path.strip())
+        if scope_err or resolved_dest is None:
+            return {"ok": False, "error": scope_err or "Invalid save_path."}
+        if resolved_dest.suffix.lower().lstrip(".") not in _VALID_EXPORT_FORMATS | {"tiff"}:
+            resolved_dest = resolved_dest.with_suffix(f".{norm_fmt}")
+        chosen_dest, policy_err = _resolve_non_interactive_save_path(resolved_dest, norm_policy)
+        if policy_err or chosen_dest is None:
+            return {"ok": False, "skipped": norm_policy == "skip", "error": policy_err or "Save rejected."}
+        chosen_dest.parent.mkdir(parents=True, exist_ok=True)
+        dest_path = chosen_dest
 
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
         gp = op.find_graph(graph_name) if graph_name else op.find_graph()
-        if gp is None:
-            raise ValueError(
-                f"Graph '{graph_name}' not found." if graph_name else "No active graph found."
-            )
-        with tempfile.TemporaryDirectory(prefix="originpro_mcp_cap_") as tmpdir:
-            out_path = Path(tmpdir) / f"{gp.name}.png"
-            exported = gp.save_fig(str(out_path), type="png", replace=True, width=width)
-            target = Path(exported) if exported and Path(exported).is_file() else out_path
-            if not target.is_file():
-                raise RuntimeError(f"OriginPro did not produce exported PNG at {out_path}")
-            raw = target.read_bytes()
-            if len(raw) > MAX_CAPTURE_IMAGE_BYTES:
-                raise RuntimeError(f"Captured PNG exceeds {MAX_CAPTURE_IMAGE_BYTES} bytes.")
-            return {
-                "ok": True,
-                "graph": gp.name,
-                "long_name": gp.lname,
-                "width_requested": width,
-                "bytes": len(raw),
-                "image_base64": base64.b64encode(raw).decode("ascii"),
-            }
+        window_name = ""
+        window_long_name = ""
+        is_layout = False
+        if gp is not None:
+            window_name = gp.name
+            window_long_name = gp.lname
+        elif graph_name:
+            # Support Layout windows via LabTalk win -a when not found as a Graph page
+            escaped_win = graph_name.replace('"', '""')
+            lt_ok = op.lt_exec(f'win -a "{escaped_win}";')
+            if lt_ok is not True:
+                raise ValueError(f"Graph or layout window '{graph_name}' not found.")
+            window_name = graph_name
+            is_layout = True
+        else:
+            raise ValueError("No active graph found.")
 
-    return run_serialized("capture_window", _op_fn, timeout=timeout or 45.0)
+        def _export_to(target_file: Path) -> Path:
+            out_dir = target_file.parent
+            out_dir.mkdir(parents=True, exist_ok=True)
+            stem = target_file.stem
+            # Explicit non-sticky expGraph settings prevent Origin 2021+ per-graph leakage
+            speed_flag = 1 if eff_speed_on else 0
+            aa_flag = 1 if eff_fast_3d_aa else 2
+            escaped_dir = str(out_dir).replace('"', '""')
+            escaped_stem = stem.replace('"', '""')
+            escaped_win = window_name.replace('"', '""')
+            dots_arg = f" tr2.{norm_fmt}.dots:={eff_dpi}" if norm_fmt in {"png", "tif"} else ""
+            cmd = (
+                f'win -a "{escaped_win}"; '
+                f'expGraph type:={norm_fmt} overwrite:=replace path:="{escaped_dir}" '
+                f'filename:="{escaped_stem}" tr1.unit:=2 tr1.width:={eff_width}{dots_arg} '
+                f'tr.Margin:=tight tr.SpeedMode:={speed_flag} tr.AntiAlias:={aa_flag};'
+            )
+            used_expgraph = False
+            try:
+                ok = op.lt_exec(cmd)
+                if ok is True and target_file.is_file() and target_file.stat().st_size > 0:
+                    used_expgraph = True
+            except Exception:
+                pass
+
+            if not used_expgraph:
+                if gp is None:
+                    raise RuntimeError(f"OriginPro did not produce exported {norm_fmt} for '{window_name}'.")
+                exported = gp.save_fig(str(target_file), type=norm_fmt, replace=True, width=eff_width)
+                if exported and Path(exported).is_file():
+                    return Path(exported)
+            return target_file
+
+        if dest_path is not None:
+            target = _export_to(dest_path)
+            if not target.is_file() or target.stat().st_size == 0:
+                raise RuntimeError(f"OriginPro did not produce non-empty file at {target.name}")
+            raw = target.read_bytes()
+            saved_out = redact_paths(str(target))
+        else:
+            with tempfile.TemporaryDirectory(prefix="originpro_mcp_cap_") as tmpdir:
+                tmp_target = Path(tmpdir) / f"{window_name}.{norm_fmt}"
+                target = _export_to(tmp_target)
+                if not target.is_file() or target.stat().st_size == 0:
+                    raise RuntimeError(f"OriginPro did not produce exported {norm_fmt} for '{window_name}'.")
+                raw = target.read_bytes()
+                saved_out = ""
+
+        if len(raw) > MAX_CAPTURE_IMAGE_BYTES:
+            raise RuntimeError(f"Captured image exceeds {MAX_CAPTURE_IMAGE_BYTES} bytes.")
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "graph": window_name,
+            "long_name": window_long_name,
+            "is_layout": is_layout,
+            "mode": norm_mode,
+            "format": norm_fmt,
+            "dpi": eff_dpi,
+            "width_requested": eff_width,
+            "speed_mode": eff_speed_on,
+            "fast_3d_aa": eff_fast_3d_aa,
+            "bytes": len(raw),
+            "verified": len(raw) > 0,
+        }
+        if saved_out:
+            payload["saved_path"] = saved_out
+        if return_image and norm_fmt == "png":
+            payload["image_base64"] = base64.b64encode(raw).decode("ascii")
+        return payload
+
+    return run_serialized("capture_graph", _op_fn, timeout=timeout or 45.0)
 
 
 def copy_graph_ole(
@@ -1455,22 +2052,121 @@ def _resolve_plot_colors(
     return [hex_to_rgb(cat_stops[i % len(cat_stops)]) for i in range(count)]
 
 
+_VALID_TICK_DIRECTIONS = {
+    "in": 1,
+    "out": 2,
+    "both": 3,
+    "none": 0,
+}
+
+
+def _build_batch_style_script(
+    fig: dict[str, Any],
+    *,
+    tick_direction: str | None = None,
+    tick_font_size: int | None = None,
+    title_font_size: int | None = None,
+    font_family: str | None = None,
+    legend_frame: bool | None = None,
+    legend_position: str | None = None,
+) -> str:
+    """Assemble batched LabTalk styling commands ending with a single redraw (doc -uw;)."""
+    cmds: list[str] = []
+    show_top_right = bool(fig.get("show_top_right_axes", True))
+    top_right_ticks = bool(fig.get("top_right_ticks", False))
+    axis_mode = 3 if show_top_right else 1
+    tick_mode = 1 if top_right_ticks else 0
+
+    tick_pt = int(tick_font_size if tick_font_size is not None else fig.get("axis_tick_font_size", 26))
+    title_pt = int(title_font_size if title_font_size is not None else fig.get("axis_title_font_size", 31))
+    legend_pt = int(fig.get("legend_font_size", title_pt))
+    eff_legend_frame = int(bool(fig.get("legend_frame", False) if legend_frame is None else legend_frame))
+    eff_font = str(font_family or fig.get("font_family") or "").strip().replace('"', "")
+    eff_tick_dir = (tick_direction or fig.get("tick_direction") or "in").strip().lower()
+    tick_dir_code = _VALID_TICK_DIRECTIONS.get(eff_tick_dir, 1)
+
+    cmds.append(f"layer.x.showAxes = {axis_mode};")
+    cmds.append(f"layer.y.showAxes = {axis_mode};")
+    cmds.append(f"layer.x2.ticks = {tick_mode};")
+    cmds.append(f"layer.y2.ticks = {tick_mode};")
+    cmds.append(f"layer.x.ticks = {tick_dir_code};")
+    cmds.append(f"layer.y.ticks = {tick_dir_code};")
+    cmds.append("layer.x.showLabels = 1;")
+    cmds.append("layer.y.showLabels = 1;")
+    cmds.append(f"layer.x.label.pt = {tick_pt};")
+    cmds.append(f"layer.y.label.pt = {tick_pt};")
+    cmds.append(f"xb.fsize = {title_pt};")
+    cmds.append(f"yl.fsize = {title_pt};")
+
+    if eff_font:
+        cmds.append(f"layer.x.label.font = font({eff_font});")
+        cmds.append(f"layer.y.label.font = font({eff_font});")
+        cmds.append(f"xb.font = font({eff_font});")
+        cmds.append(f"yl.font = font({eff_font});")
+
+    page_w = fig.get("page_width_in")
+    page_h = fig.get("page_height_in")
+    if isinstance(page_w, (int, float)) and page_w > 0:
+        cmds.append(f"page.width = {float(page_w) * 1000.0:.1f};")
+    if isinstance(page_h, (int, float)) and page_h > 0:
+        cmds.append(f"page.height = {float(page_h) * 1000.0:.1f};")
+
+    cmds.append(f"legend.fsize = {legend_pt};")
+    cmds.append(f"legend.showframe = {eff_legend_frame};")
+    cmds.append("legend.background = 0;")
+    cmds.append("legend.attach = 2;")
+    if eff_font:
+        cmds.append(f"legend.font = font({eff_font});")
+    if legend_position and legend_position.strip().lower() == "none":
+        cmds.append("legend.show = 0;")
+
+    cmds.append("doc -uw;")
+    return " ".join(cmds)
+
+
 def _apply_default_graph_style(
     op: Any,
     gl: Any,
     xy_series: list[tuple[list[float], list[float]]] | None = None,
     plot_type: str | int = "l",
     palette: str = "auto",
+    *,
+    style_override: dict[str, Any] | None = None,
+    tick_direction: str | None = None,
+    tick_font_size: int | None = None,
+    title_font_size: int | None = None,
+    font_family: str | None = None,
+    line_width_override: float | None = None,
+    legend_frame: bool | None = None,
+    legend_position: str | None = None,
 ) -> None:
-    """Apply publication-quality default styling from user preferences to a 2D graph layer."""
-    prefs = get_user_preferences()
+    """Apply batched publication styling (single LabTalk redraw transaction) to a 2D layer."""
+    prefs = style_override if style_override is not None else get_user_preferences()
     fig = prefs.get("figure_defaults", {})
     palettes = prefs.get("color_palettes", {})
 
+    # Keep direct axis/label styling batched in one lt_exec transaction ending with doc -uw;
+    batch_cmd = _build_batch_style_script(
+        fig,
+        tick_direction=tick_direction,
+        tick_font_size=tick_font_size,
+        title_font_size=title_font_size,
+        font_family=font_family,
+        legend_frame=legend_frame,
+        legend_position=legend_position,
+    )
+    try:
+        op.lt_exec(batch_cmd)
+    except Exception:
+        pass
+
+    # Also apply key layer properties via OriginExt layer API for compatibility
     show_top_right = bool(fig.get("show_top_right_axes", True))
     top_right_ticks = bool(fig.get("top_right_ticks", False))
     axis_mode = 3 if show_top_right else 1
     tick_mode = 1 if top_right_ticks else 0
+    tick_pt = int(tick_font_size if tick_font_size is not None else fig.get("axis_tick_font_size", 26))
+    title_pt = int(title_font_size if title_font_size is not None else fig.get("axis_title_font_size", 31))
 
     gl.set_int("x.showAxes", axis_mode)
     gl.set_int("y.showAxes", axis_mode)
@@ -1478,9 +2174,6 @@ def _apply_default_graph_style(
     gl.set_int("y2.ticks", tick_mode)
     gl.set_int("x.showLabels", 1)
     gl.set_int("y.showLabels", 1)
-
-    tick_pt = int(fig.get("axis_tick_font_size", 26))
-    title_pt = int(fig.get("axis_title_font_size", 31))
     gl.set_int("x.label.pt", tick_pt)
     gl.set_int("y.label.pt", tick_pt)
     for lbl_name in ("xb", "yl"):
@@ -1488,7 +2181,7 @@ def _apply_default_graph_style(
         if lbl is not None:
             lbl.set_int("fsize", title_pt)
 
-    line_width = float(fig.get("line_width", 3.0))
+    line_width = float(line_width_override if line_width_override is not None else fig.get("line_width", 3.0))
     symbol_kind = int(fig.get("symbol_kind", 20))
     symbol_interior = int(fig.get("symbol_interior", 0))
     symbol_size = int(fig.get("symbol_size", 12))
@@ -1507,15 +2200,15 @@ def _apply_default_graph_style(
     if lgnd is None:
         return
     lgnd.set_int("fsize", int(fig.get("legend_font_size", 31)))
-    lgnd.set_int("showframe", 1 if fig.get("legend_frame", False) else 0)
+    lgnd.set_int("showframe", 1 if (fig.get("legend_frame", False) if legend_frame is None else legend_frame) else 0)
     lgnd.set_int("background", 0)
     lgnd.set_int("attach", 2)
-    try:
-        op.lt_exec("doc -uw;")
-    except Exception:
-        pass
 
-    if not fig.get("legend_auto_place", True):
+    if legend_position and legend_position.strip().lower() == "none":
+        lgnd.set_int("show", 0)
+        return
+
+    if not fig.get("legend_auto_place", True) and not legend_position:
         return
 
     try:
@@ -1544,9 +2237,261 @@ def _apply_default_graph_style(
 
     dx = raw_dx if math.isfinite(raw_dx) and raw_dx > 0 else 0.25 * x_span
     dy = raw_dy if math.isfinite(raw_dy) and raw_dy > 0 else 0.14 * y_span
-    _, cx, cy = _choose_legend_corner(x_lo, x_hi, y_lo, y_hi, dx, dy, xy_series or [])
+    norm_pos = (legend_position or "auto").strip().lower()
+    if norm_pos in {"top-right", "top-left", "bottom-right", "bottom-left"}:
+        eff_dx = min(max(dx, 0.18 * x_span), 0.85 * x_span)
+        eff_dy = min(max(dy, 0.14 * y_span), 0.85 * y_span)
+        pad_x = min(0.04 * x_span, max(0.0, (x_span - eff_dx) * 0.45))
+        pad_y = min(0.05 * y_span, max(0.0, (y_span - eff_dy) * 0.45))
+        corner_coords = {
+            "top-right": (x_hi - pad_x - eff_dx / 2.0, y_hi - pad_y - eff_dy / 2.0),
+            "top-left": (x_lo + pad_x + eff_dx / 2.0, y_hi - pad_y - eff_dy / 2.0),
+            "bottom-right": (x_hi - pad_x - eff_dx / 2.0, y_lo + pad_y + eff_dy / 2.0),
+            "bottom-left": (x_lo + pad_x + eff_dx / 2.0, y_lo + pad_y + eff_dy / 2.0),
+        }
+        cx, cy = corner_coords[norm_pos]
+    else:
+        _, cx, cy = _choose_legend_corner(x_lo, x_hi, y_lo, y_hi, dx, dy, xy_series or [])
+    # legend.x / legend.y use data/layer coordinates (with legend.attach = 2)
     lgnd.set_float("x", cx)
     lgnd.set_float("y", cy)
+
+
+def _validate_template_arg(template: str) -> tuple[str, str | None]:
+    """Validate template path against ORIGIN_ALLOWED_DIRS when referencing a .otp/.otpu file."""
+    clean = (template or "").strip()
+    if not clean:
+        return "", None
+    looks_like_path = (
+        "\\" in clean
+        or "/" in clean
+        or clean.lower().endswith((".otp", ".otpu"))
+    )
+    if not looks_like_path:
+        return clean, None
+    resolved, err = validate_path_in_allowed_dirs(clean)
+    if err or resolved is None:
+        return "", err or "Invalid template path."
+    if not resolved.is_file():
+        return "", f"Template file not found: {redact_paths(str(resolved))}"
+    return str(resolved), None
+
+
+def _verify_axis_readback(
+    actual_ax: dict[str, Any],
+    *,
+    label: str,
+    req_from: float | None,
+    req_to: float | None,
+    req_scale: str | int | None,
+    req_title: str | None,
+) -> list[str]:
+    mismatches: list[str] = []
+    limits = actual_ax.get("limits")
+    if isinstance(limits, list) and len(limits) >= 2:
+        if req_from is not None and isinstance(limits[0], (int, float)):
+            if not math.isclose(float(limits[0]), float(req_from), rel_tol=1e-3, abs_tol=1e-6):
+                mismatches.append(f"{label}_from requested {req_from} != actual {limits[0]}")
+        if req_to is not None and isinstance(limits[1], (int, float)):
+            if not math.isclose(float(limits[1]), float(req_to), rel_tol=1e-3, abs_tol=1e-6):
+                mismatches.append(f"{label}_to requested {req_to} != actual {limits[1]}")
+    if req_scale is not None:
+        expected_name = (
+            _AXIS_SCALE_NAMES.get(req_scale, str(req_scale))
+            if isinstance(req_scale, int)
+            else str(req_scale).lower()
+        )
+        actual_name = str(actual_ax.get("scale", "")).lower()
+        if actual_name and actual_name != expected_name:
+            mismatches.append(f"{label}_scale requested '{expected_name}' != actual '{actual_name}'")
+    if req_title is not None and str(actual_ax.get("title", "")) != req_title:
+        mismatches.append(f"{label}_title requested {req_title!r} != actual {actual_ax.get('title')!r}")
+    return mismatches
+
+
+def plot_and_style_graph(
+    graph_name: str = "",
+    book: str = "",
+    sheet: str | int = 0,
+    x_col: str | int = 0,
+    y_cols: list[str | int] | None = None,
+    plot_type: str | int = "l",
+    template: str = "",
+    long_name: str = "",
+    preset: str = "default",
+    palette: str = "auto",
+    layer: int = 0,
+    x_from: float | None = None,
+    x_to: float | None = None,
+    x_step: float | None = None,
+    y_from: float | None = None,
+    y_to: float | None = None,
+    y_step: float | None = None,
+    x_scale: str | int | None = None,
+    y_scale: str | int | None = None,
+    x_title: str | None = None,
+    y_title: str | None = None,
+    rescale: bool = False,
+    tick_direction: str | None = None,
+    tick_font_size: int | None = None,
+    title_font_size: int | None = None,
+    font_family: str | None = None,
+    line_width: float | None = None,
+    legend_position: str | None = None,
+    legend_frame: bool | None = None,
+    house_style: dict[str, Any] | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Create or restyle a graph page in one batched COM/LabTalk transaction with readback."""
+    if layer < 0:
+        return {"ok": False, "error": "layer must be >= 0."}
+    for scale_val, label in ((x_scale, "x"), (y_scale, "y")):
+        err = _validate_axis_scale(scale_val, label)
+        if err:
+            return {"ok": False, "error": err}
+    if palette not in _VALID_PALETTE_MODES:
+        return {
+            "ok": False,
+            "error": f"Invalid palette '{palette}'. Expected one of {sorted(_VALID_PALETTE_MODES)}.",
+        }
+    norm_preset = (preset or "default").strip().lower()
+    valid_presets = {"default", "acs_single", "acs_double", "nature_single", "nature_double", "house_style", "none"}
+    if norm_preset not in valid_presets:
+        return {"ok": False, "error": f"Invalid preset '{preset}'. Expected one of {sorted(valid_presets)}."}
+
+    tpl_resolved, tpl_err = _validate_template_arg(template)
+    if tpl_err:
+        return {"ok": False, "error": tpl_err}
+
+    creating_new = not graph_name.strip()
+    target_y_cols: list[str | int] = []
+    if creating_new:
+        target_y_cols = [1] if y_cols is None else list(y_cols)
+        if not target_y_cols:
+            return {"ok": False, "error": "y_cols must contain at least one column when creating a graph."}
+        if isinstance(plot_type, str):
+            if plot_type not in _VALID_PLOT_TYPES:
+                return {
+                    "ok": False,
+                    "error": f"Invalid plot_type '{plot_type}'. Expected one of {sorted(_VALID_PLOT_TYPES)} or an integer.",
+                }
+        elif not isinstance(plot_type, int):
+            return {"ok": False, "error": "plot_type must be a string or integer."}
+
+    if tick_direction is not None and tick_direction.strip().lower() not in _VALID_TICK_DIRECTIONS:
+        return {"ok": False, "error": f"tick_direction must be one of {sorted(_VALID_TICK_DIRECTIONS)}."}
+
+    eff_house_style = house_style
+    if norm_preset == "house_style" and eff_house_style is None:
+        eff_house_style = sessions.load_house_style_profile()
+    style_bundle = resolve_style_preset(norm_preset, house_style=eff_house_style) if norm_preset != "none" else None
+
+    def _op_fn() -> dict[str, Any]:
+        op = _attach_existing_origin()
+        xy_series: list[tuple[list[float], list[float]]] = []
+        wb_name = ""
+        wks_name = ""
+
+        if creating_new:
+            wks = _resolve_worksheet(op, book=book, sheet=sheet)
+            wb = wks.get_book()
+            wb_name = wb.name
+            wks_name = wks.name
+            gp = op.new_graph(lname=long_name, template=tpl_resolved)
+            if gp is None:
+                raise RuntimeError("OriginPro failed to create a new graph page.")
+            gl = gp[0]
+            for yc in target_y_cols:
+                dp = gl.add_plot(wks, coly=yc, colx=x_col, type=plot_type)
+                if dp is None:
+                    raise RuntimeError(f"Failed to add plot for x={x_col!r}, y={yc!r}.")
+            gl.rescale()
+            xy_series = _collect_xy_series(wks, x_col, target_y_cols)
+        else:
+            gp = op.find_graph(graph_name.strip())
+            if gp is None:
+                raise ValueError(f"Graph '{graph_name.strip()}' not found.")
+            layers = list(gp)
+            if layer >= len(layers):
+                raise IndexError(f"Layer index {layer} out of range (graph has {len(layers)} layers).")
+            gl = layers[layer]
+            if y_cols:
+                wks = _resolve_worksheet(op, book=book, sheet=sheet)
+                for yc in y_cols:
+                    gl.add_plot(wks, coly=yc, colx=x_col, type=plot_type)
+                xy_series = _collect_xy_series(wks, x_col, list(y_cols))
+            if rescale:
+                gl.rescale()
+
+        ax_x = gl.axis("x")
+        if x_scale is not None:
+            ax_x.scale = x_scale
+        if x_from is not None or x_to is not None or x_step is not None:
+            ax_x.set_limits(begin=x_from, end=x_to, step=x_step)
+        if x_title is not None:
+            ax_x.title = x_title
+
+        ax_y = gl.axis("y")
+        if y_scale is not None:
+            ax_y.scale = y_scale
+        if y_from is not None or y_to is not None or y_step is not None:
+            ax_y.set_limits(begin=y_from, end=y_to, step=y_step)
+        if y_title is not None:
+            ax_y.title = y_title
+
+        if style_bundle is not None:
+            _apply_default_graph_style(
+                op,
+                gl,
+                xy_series=xy_series,
+                plot_type=plot_type,
+                palette=palette,
+                style_override=style_bundle,
+                tick_direction=tick_direction,
+                tick_font_size=tick_font_size,
+                title_font_size=title_font_size,
+                font_family=font_family,
+                line_width_override=line_width,
+                legend_frame=legend_frame,
+                legend_position=legend_position,
+            )
+
+        # Verification-first readback: report what Origin actually did
+        actual_x = _inspect_axis(gl, "x")
+        actual_y = _inspect_axis(gl, "y")
+        plot_count = len(list(gl.plot_list()))
+        layer_count = len(list(gp))
+        mismatches = _verify_axis_readback(
+            actual_x, label="x", req_from=x_from, req_to=x_to, req_scale=x_scale, req_title=x_title
+        ) + _verify_axis_readback(
+            actual_y, label="y", req_from=y_from, req_to=y_to, req_scale=y_scale, req_title=y_title
+        )
+        if creating_new and plot_count == 0:
+            mismatches.append("plot_count is 0 after creating graph.")
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "graph": gp.name,
+            "long_name": gp.lname,
+            "created": creating_new,
+            "layer": layer,
+            "layer_count": layer_count,
+            "plot_count": plot_count,
+            "preset": norm_preset,
+            "palette": palette if norm_preset != "none" else "none",
+            "x_axis": actual_x,
+            "y_axis": actual_y,
+            "uses_master_page": _graph_uses_master_page(op, gp),
+            "verified": not mismatches,
+        }
+        if wb_name:
+            payload["book"] = wb_name
+            payload["sheet"] = wks_name
+        if mismatches:
+            payload["mismatches"] = mismatches
+        return payload
+
+    return run_serialized("plot_and_style_graph", _op_fn, timeout=timeout or 45.0)
 
 
 def create_graph(
@@ -1680,6 +2625,7 @@ def inspect_graph(graph_name: str = "") -> dict[str, Any]:
             "ok": True,
             "graph": gp.name,
             "long_name": gp.lname,
+            "uses_master_page": _graph_uses_master_page(op, gp),
             "layer_count": len(layers),
             "layers": layers,
         }
@@ -1954,6 +2900,542 @@ def _extract_nlfit_parameters(raw: dict[str, Any]) -> dict[str, dict[str, Any]]:
                 "fixed": bool(fixed_raw) if fixed_raw is not None else None,
             }
     return params_out
+
+
+def fit_curve(
+    book: str = "",
+    sheet: str | int = 0,
+    x_col: str | int = 0,
+    y_col: str | int = 1,
+    model: str = "linear",
+    params: dict[str, float] | None = None,
+    fixed_params: dict[str, float | bool] | None = None,
+    fix_intercept: float | None = None,
+    iterations: int | None = 100,
+    create_report: bool = False,
+    include_raw_details: bool = False,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Fast report-free linear or nonlinear fit returning verified parameters, errors, and R²."""
+    clean_model = (model or "linear").strip()
+    if not clean_model:
+        return {"ok": False, "error": "model must be non-empty ('linear' or an NLFit function name)."}
+    if clean_model.lower() != "linear" and iterations is not None and int(iterations) < 1:
+        return {"ok": False, "error": "iterations must be >= 1 when specified."}
+
+    def _op_fn() -> dict[str, Any]:
+        op = _attach_existing_origin()
+        wks = _resolve_worksheet(op, book=book, sheet=sheet)
+        wb = wks.get_book()
+        warnings: list[str] = []
+
+        if clean_model.lower() == "linear":
+            lr = op.LinearFit()
+            lr.set_data(wks, x_col, y_col)
+            if fix_intercept is not None:
+                lr.fix_intercept(float(fix_intercept))
+            raw = lr.result() or {}
+            report_created = False
+            if create_report:
+                try:
+                    lr.report()
+                    report_created = True
+                except Exception as exc:
+                    warnings.append(f"Report generation failed: {exc}")
+
+            params_node = raw.get("Parameters") if isinstance(raw.get("Parameters"), dict) else {}
+            slope_node = params_node.get("Slope") if isinstance(params_node.get("Slope"), dict) else {}
+            intercept_node = params_node.get("Intercept") if isinstance(params_node.get("Intercept"), dict) else {}
+            stats = _flatten_fit_stats(raw)
+            slope_val = _sanitize_json_value(slope_node.get("Value"))
+            int_val = _sanitize_json_value(intercept_node.get("Value"))
+            if slope_val is None or int_val is None:
+                warnings.append("Missing slope or intercept in linear fit result.")
+            payload: dict[str, Any] = {
+                "ok": True,
+                "book": wb.name,
+                "sheet": wks.name,
+                "x_col": x_col,
+                "y_col": y_col,
+                "model": "linear",
+                "fixed_intercept": fix_intercept,
+                "slope": slope_val,
+                "slope_err": _sanitize_json_value(slope_node.get("Error")),
+                "intercept": int_val,
+                "intercept_err": _sanitize_json_value(intercept_node.get("Error")),
+                "r_squared": _pick_stat(stats, "RSqCOD", "R-Square (COD)", "RSq", "R2"),
+                "adj_r_squared": _pick_stat(stats, "AdjRSq", "Adj. R-Square"),
+                "residual_sum_of_squares": _pick_stat(stats, "RSS", "SSR", "Residual Sum of Squares"),
+                "pearson_r": _pick_stat(stats, "PearsonR", "Pearson's r", "Correlation", "Rvalue"),
+                "n_points": _pick_stat(stats, "N", "Points", "Number of Points"),
+                "dof": _pick_stat(stats, "DOF", "Degrees of Freedom"),
+                "report_created": report_created,
+                "verified": not warnings,
+            }
+            if warnings:
+                payload["warnings"] = warnings
+            if include_raw_details:
+                payload["details"] = _sanitize_json_value(raw)
+            return payload
+
+        nl = op.NLFit(clean_model)
+        nl.set_data(wks, x_col, y_col)
+        if params:
+            for p_name, p_val in params.items():
+                nl.set_param(str(p_name), float(p_val))
+        if fixed_params:
+            for p_name, p_val in fixed_params.items():
+                nl.fix_param(str(p_name), p_val if isinstance(p_val, bool) else float(p_val))
+        iter_arg: str | int = "" if iterations is None else min(int(iterations), 10_000)
+        nl.fit(iter_arg)
+        raw = nl.result() or {}
+        report_created = False
+        if create_report:
+            try:
+                nl.report()
+                report_created = True
+            except Exception as exc:
+                warnings.append(f"Report generation failed: {exc}")
+
+        flat_stats = _flatten_fit_stats(raw)
+        fit_status = _pick_stat(flat_stats, "fitstatus", "status", "Status", "conv")
+        converged: bool | None = None
+        if isinstance(fit_status, (int, float)):
+            converged = int(fit_status) in {1, 100}
+        elif isinstance(fit_status, str):
+            converged = "converg" in fit_status.lower() or "success" in fit_status.lower()
+        if converged is False:
+            warnings.append(f"Fit did not converge (status={fit_status!r}).")
+
+        extracted = _extract_nlfit_parameters(raw)
+        if not extracted:
+            warnings.append("No fitted parameters returned by NLFit.result().")
+
+        payload = {
+            "ok": True,
+            "book": wb.name,
+            "sheet": wks.name,
+            "x_col": x_col,
+            "y_col": y_col,
+            "model": clean_model,
+            "parameters": extracted,
+            "r_squared": _pick_stat(flat_stats, "cod", "RSqCOD", "R-Square (COD)", "RSq", "R2"),
+            "adj_r_squared": _pick_stat(flat_stats, "adjr", "AdjRSq", "Adj. R-Square"),
+            "reduced_chi_square": _pick_stat(flat_stats, "chisqr", "ReducedChiSq", "Reduced Chi-Sqr", "redchi"),
+            "chi_square": _pick_stat(flat_stats, "chisq", "ChiSq", "Chi-Sqr"),
+            "residual_sum_of_squares": _pick_stat(flat_stats, "ssr", "RSS", "Residual Sum of Squares"),
+            "n_points": _pick_stat(flat_stats, "npts", "N", "Points", "Number of Points"),
+            "dof": _pick_stat(flat_stats, "dof", "DOF", "Degrees of Freedom"),
+            "iterations_run": _pick_stat(flat_stats, "niter", "Iterations", "NIter"),
+            "fit_status": fit_status,
+            "converged": converged,
+            "report_created": report_created,
+            "verified": not warnings,
+        }
+        if warnings:
+            payload["warnings"] = warnings
+        if include_raw_details:
+            payload["details"] = _sanitize_json_value(raw)
+        return payload
+
+    return run_serialized("fit_curve", _op_fn, timeout=timeout or 60.0)
+
+
+def batch_analyze(
+    paths: list[str] | None = None,
+    folder: str = "",
+    pattern: str = "*.txt",
+    baseline_path: str = "",
+    shared_x: bool = True,
+    dtype: str = "double",
+    keep_dc: bool = False,
+    book: str = "",
+    sheet: str | int = 0,
+    xy_pairs: list[dict[str, Any]] | None = None,
+    fit_model: str = "",
+    params: dict[str, float] | None = None,
+    fixed_params: dict[str, float | bool] | None = None,
+    create_report: bool = False,
+    plot: bool = False,
+    preset: str = "default",
+    palette: str = "auto",
+    template: str = "",
+    x_title: str | None = None,
+    y_title: str | None = None,
+    house_style: dict[str, Any] | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Batch-import, optionally fit (report-free), and plot multiple datasets in one call."""
+    importing = bool(paths) or bool(folder.strip())
+    if importing:
+        imp_res = import_multiple_files(
+            paths=paths,
+            book_name=book,
+            shared_x=shared_x,
+            baseline_path=baseline_path,
+            folder=folder,
+            pattern=pattern,
+            dtype=dtype,
+            keep_dc=keep_dc,
+            timeout=timeout or 90.0,
+        )
+        if not imp_res.get("ok"):
+            return imp_res
+        target_book = str(imp_res.get("book", ""))
+        target_sheet: str | int = str(imp_res.get("sheet", ""))
+        imported_files = imp_res.get("file_stems", [])
+    else:
+        target_book = book
+        target_sheet = sheet
+        imported_files = []
+
+    tpl_resolved, tpl_err = _validate_template_arg(template)
+    if tpl_err:
+        return {"ok": False, "error": tpl_err}
+
+    clean_model = (fit_model or "").strip()
+
+    def _op_fn() -> dict[str, Any]:
+        op = _attach_existing_origin()
+        wks = _resolve_worksheet(op, book=target_book, sheet=target_sheet)
+        wb = wks.get_book()
+        ncols = int(wks.cols)
+
+        pairs: list[tuple[str | int, str | int, str]] = []
+        if xy_pairs:
+            for item in xy_pairs:
+                xc = item.get("x_col", 0)
+                yc = item.get("y_col", 1)
+                lbl = str(item.get("label") or f"col_{yc}")
+                pairs.append((xc, yc, lbl))
+        else:
+            if importing and not shared_x:
+                for idx in range(1, ncols, 2):
+                    lbl = imported_files[idx // 2] if (idx // 2) < len(imported_files) else f"col_{idx}"
+                    pairs.append((idx - 1, idx, lbl))
+            else:
+                for idx in range(1, ncols):
+                    lbl = imported_files[idx - 1] if (idx - 1) < len(imported_files) else f"col_{idx}"
+                    pairs.append((0, idx, lbl))
+
+        results: list[dict[str, Any]] = []
+        failures: list[dict[str, Any]] = []
+
+        if clean_model:
+            for xc, yc, lbl in pairs:
+                try:
+                    if clean_model.lower() == "linear":
+                        lr = op.LinearFit()
+                        lr.set_data(wks, xc, yc)
+                        raw = lr.result() or {}
+                        if create_report:
+                            lr.report()
+                        pnode = raw.get("Parameters") if isinstance(raw.get("Parameters"), dict) else {}
+                        stats = _flatten_fit_stats(raw)
+                        results.append(
+                            {
+                                "label": lbl,
+                                "x_col": xc,
+                                "y_col": yc,
+                                "slope": _sanitize_json_value((pnode.get("Slope") or {}).get("Value")),
+                                "intercept": _sanitize_json_value((pnode.get("Intercept") or {}).get("Value")),
+                                "r_squared": _pick_stat(stats, "RSqCOD", "R-Square (COD)", "RSq", "R2"),
+                                "converged": True,
+                            }
+                        )
+                    else:
+                        nl = op.NLFit(clean_model)
+                        nl.set_data(wks, xc, yc)
+                        if params:
+                            for pn, pv in params.items():
+                                nl.set_param(str(pn), float(pv))
+                        if fixed_params:
+                            for pn, pv in fixed_params.items():
+                                nl.fix_param(str(pn), pv if isinstance(pv, bool) else float(pv))
+                        nl.fit(100)
+                        raw = nl.result() or {}
+                        if create_report:
+                            nl.report()
+                        flat_stats = _flatten_fit_stats(raw)
+                        fs = _pick_stat(flat_stats, "fitstatus", "status", "Status", "conv")
+                        conv: bool | None = None
+                        if isinstance(fs, (int, float)):
+                            conv = int(fs) in {1, 100}
+                        elif isinstance(fs, str):
+                            conv = "converg" in fs.lower() or "success" in fs.lower()
+                        results.append(
+                            {
+                                "label": lbl,
+                                "x_col": xc,
+                                "y_col": yc,
+                                "r_squared": _pick_stat(flat_stats, "cod", "RSqCOD", "R-Square (COD)", "RSq", "R2"),
+                                "converged": conv,
+                                "parameters": _extract_nlfit_parameters(raw),
+                            }
+                        )
+                except Exception as exc:
+                    failures.append({"label": lbl, "x_col": xc, "y_col": yc, "error": redact_paths(str(exc))})
+
+        graph_name_out: str | None = None
+        if plot and pairs:
+            gp = op.new_graph(template=tpl_resolved)
+            if gp is not None:
+                gl = gp[0]
+                for xc, yc, _lbl in pairs:
+                    gl.add_plot(wks, coly=yc, colx=xc, type="l")
+                gl.rescale()
+                if x_title is not None:
+                    gl.axis("x").title = x_title
+                if y_title is not None:
+                    gl.axis("y").title = y_title
+                if (preset or "default").strip().lower() != "none":
+                    style_bundle = resolve_style_preset(preset, house_style=house_style)
+                    xy_series = _collect_xy_series(wks, pairs[0][0], [p[1] for p in pairs])
+                    _apply_default_graph_style(
+                        op,
+                        gl,
+                        xy_series=xy_series,
+                        plot_type="l",
+                        palette=palette,
+                        style_override=style_bundle,
+                    )
+                graph_name_out = gp.name
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "book": wb.name,
+            "sheet": wks.name,
+            "datasets_count": len(pairs),
+            "imported": importing,
+            "fit_model": clean_model or None,
+            "report_created": bool(create_report) if clean_model else False,
+            "results": results,
+            "failures": failures,
+        }
+        if graph_name_out:
+            payload["graph"] = graph_name_out
+        return payload
+
+    return run_serialized("batch_analyze", _op_fn, timeout=timeout or 120.0)
+
+
+def _rgb_to_hex(color: Any) -> str | None:
+    if isinstance(color, (tuple, list)) and len(color) == 3:
+        try:
+            r, g, b = (int(color[0]), int(color[1]), int(color[2]))
+            if 0 <= r <= 255 and 0 <= g <= 255 and 0 <= b <= 255:
+                return f"#{r:02X}{g:02X}{b:02X}"
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _modal_value(values: list[Any]) -> Any:
+    if not values:
+        return None
+    counts: dict[Any, int] = {}
+    for v in values:
+        counts[v] = counts.get(v, 0) + 1
+    return max(counts.items(), key=lambda kv: kv[1])[0]
+
+
+def profile_project(
+    save_profile: bool = False,
+    max_graphs: int = 10,
+    max_books: int = 20,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Inspect an OriginPro project to summarize workflow patterns and lab house style.
+
+    Captures folder hierarchy summary, workbook/column naming & units, graph fonts/colors/
+    dimensions/ticks, detected templates, and fit patterns. Optionally merges a compact,
+    redacted house-style profile into local session storage (save_profile=True).
+    """
+    max_graphs = max(1, min(int(max_graphs), 50))
+    max_books = max(1, min(int(max_books), 100))
+
+    def _op_fn() -> dict[str, Any]:
+        op = _attach_existing_origin()
+        folders: list[str] = []
+        max_depth_seen = 0
+
+        def _walk(fobj: Any, depth: int) -> None:
+            nonlocal max_depth_seen
+            max_depth_seen = max(max_depth_seen, depth)
+            p_attr = getattr(fobj, "Path", "")
+            p_val = p_attr() if callable(p_attr) else p_attr
+            if isinstance(p_val, str) and p_val:
+                folders.append(redact_paths(p_val))
+            try:
+                for sub in getattr(fobj, "Folders", ()):
+                    if len(folders) >= 100:
+                        break
+                    _walk(sub, depth + 1)
+            except Exception:
+                pass
+
+        try:
+            root = op.pe.root_folder()
+            _walk(root.obj, 1)
+        except Exception:
+            pass
+
+        book_names: list[str] = []
+        col_long_names: list[str] = []
+        units_seen: dict[str, int] = {}
+        fit_sheets: list[str] = []
+        for wb in list(op.pages("w"))[:max_books]:
+            bname = str(getattr(wb, "name", "") or "")
+            if bname:
+                book_names.append(bname)
+            try:
+                for wks in wb:
+                    sname = str(getattr(wks, "name", "") or "")
+                    if "fit" in sname.lower():
+                        fit_sheets.append(f"{bname}!{sname}")
+                    ncols = int(wks.cols) if isinstance(wks.cols, (int, float)) else 0
+                    for c_idx in range(min(ncols, 30)):
+                        try:
+                            cobj = wks.obj[c_idx]
+                            ln = cobj.GetLongName()
+                            un = cobj.GetUnits()
+                            if isinstance(ln, str) and ln.strip() and len(col_long_names) < 25:
+                                col_long_names.append(ln.strip())
+                            if isinstance(un, str) and un.strip():
+                                key = un.strip()
+                                units_seen[key] = units_seen.get(key, 0) + 1
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+        tick_pts: list[int] = []
+        title_pts: list[int] = []
+        legend_pts: list[int] = []
+        line_widths: list[float] = []
+        symbol_sizes: list[int] = []
+        palette_hex: list[str] = []
+        templates_seen: list[str] = []
+        tick_dirs: list[int] = []
+        show_top_right_vals: list[bool] = []
+        graph_names: list[str] = []
+        master_page_graphs: list[str] = []
+
+        for gp in list(op.pages("g"))[:max_graphs]:
+            gname = str(getattr(gp, "name", "") or "")
+            if gname:
+                graph_names.append(gname)
+            if _graph_uses_master_page(op, gp):
+                master_page_graphs.append(gname)
+            try:
+                tpl = gp.get_str("template")
+                if isinstance(tpl, str) and tpl.strip() and tpl.strip() not in templates_seen:
+                    templates_seen.append(tpl.strip())
+            except Exception:
+                pass
+            try:
+                gl = gp[0]
+                tp = gl.get_int("x.label.pt")
+                if isinstance(tp, (int, float)) and not isinstance(tp, bool) and tp > 0:
+                    tick_pts.append(int(tp))
+                td = gl.get_int("x.ticks")
+                if isinstance(td, (int, float)) and not isinstance(td, bool):
+                    tick_dirs.append(int(td))
+                sa = gl.get_int("x.showAxes")
+                if isinstance(sa, (int, float)) and not isinstance(sa, bool):
+                    show_top_right_vals.append(int(sa) == 3)
+                xb = gl.label("xb")
+                if xb is not None:
+                    fs = xb.get_int("fsize")
+                    if isinstance(fs, (int, float)) and not isinstance(fs, bool) and fs > 0:
+                        title_pts.append(int(fs))
+                lg = gl.label("Legend")
+                if lg is not None:
+                    lfs = lg.get_int("fsize")
+                    if isinstance(lfs, (int, float)) and not isinstance(lfs, bool) and lfs > 0:
+                        legend_pts.append(int(lfs))
+                for dp in list(gl.plot_list())[:12]:
+                    try:
+                        lw = dp.get_float("line.width")
+                        if isinstance(lw, (int, float)) and not isinstance(lw, bool) and lw > 0:
+                            line_widths.append(round(float(lw), 2))
+                    except Exception:
+                        pass
+                    try:
+                        ss = dp.symbol_size
+                        if isinstance(ss, (int, float)) and not isinstance(ss, bool) and ss > 0:
+                            symbol_sizes.append(int(ss))
+                    except Exception:
+                        pass
+                    try:
+                        hx = _rgb_to_hex(dp.color)
+                        if hx and hx not in palette_hex and len(palette_hex) < 12:
+                            palette_hex.append(hx)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        rev_tick_map = {1: "in", 2: "out", 3: "both", 0: "none"}
+        fig_profile: dict[str, Any] = {}
+        if tick_pts:
+            fig_profile["axis_tick_font_size"] = _modal_value(tick_pts)
+        if title_pts:
+            fig_profile["axis_title_font_size"] = _modal_value(title_pts)
+        if legend_pts:
+            fig_profile["legend_font_size"] = _modal_value(legend_pts)
+        if line_widths:
+            fig_profile["line_width"] = _modal_value(line_widths)
+        if symbol_sizes:
+            fig_profile["symbol_size"] = _modal_value(symbol_sizes)
+        if tick_dirs:
+            modal_td = _modal_value(tick_dirs)
+            if modal_td in rev_tick_map:
+                fig_profile["tick_direction"] = rev_tick_map[modal_td]
+        if show_top_right_vals:
+            fig_profile["show_top_right_axes"] = bool(_modal_value(show_top_right_vals))
+
+        style_summary: dict[str, Any] = {"figure_defaults": fig_profile}
+        if palette_hex:
+            style_summary["color_palettes"] = {"categorical_traces": palette_hex}
+        if templates_seen:
+            style_summary["templates"] = templates_seen
+
+        top_units = sorted(units_seen.items(), key=lambda kv: -kv[1])[:12]
+        profile_saved = False
+        saved_profile: dict[str, Any] | None = None
+        if save_profile:
+            saved_profile = sessions.save_house_style_profile(style_summary)
+            profile_saved = True
+
+        return {
+            "ok": True,
+            "folder_summary": {
+                "count": len(folders),
+                "max_depth": max_depth_seen,
+                "paths": folders[:20],
+            },
+            "workbooks_summary": {
+                "count": len(book_names),
+                "names": book_names,
+                "sample_column_names": col_long_names[:15],
+                "common_units": [u for u, _c in top_units],
+            },
+            "graphs_summary": {
+                "count": len(graph_names),
+                "names": graph_names,
+                "templates": templates_seen,
+                "master_page_graphs": master_page_graphs,
+            },
+            "fit_patterns": {
+                "fit_sheet_count": len(fit_sheets),
+                "fit_sheets": fit_sheets[:15],
+            },
+            "house_style": saved_profile if saved_profile is not None else style_summary,
+            "profile_saved": profile_saved,
+        }
+
+    return run_serialized("profile_project", _op_fn, timeout=timeout or 45.0)
 
 
 def nonlinear_fit(

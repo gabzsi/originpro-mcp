@@ -67,6 +67,7 @@ class _FakePresentation:
 
     def SaveAs(self, path: str) -> None:
         self.saved_paths.append(path)
+        Path(path).write_bytes(b"PK\x03\x04fake-pptx")
 
 
 class TestPowerPointExport(unittest.TestCase):
@@ -121,7 +122,7 @@ class TestPowerPointExport(unittest.TestCase):
         ):
             res = powerpoint.send_graphs_to_powerpoint()
         self.assertFalse(res["ok"])
-        self.assertIn("copy_graph_ole", res["error"])
+        self.assertIn("mode='clipboard'", res["error"])
 
     def test_send_graphs_to_powerpoint_new_deck_titles_and_centering(self) -> None:
         gp1 = _FakeGraph("Graph1", "Gaussian Fit")
@@ -147,7 +148,7 @@ class TestPowerPointExport(unittest.TestCase):
             self.assertEqual(res["graphs"], ["Graph1", "Graph2"])
             self.assertTrue(res["saved"])
             self.assertEqual(res["format"], "OLE")
-            self.assertEqual(res["ppt_path"], str(out_pptx.resolve()))
+            self.assertEqual(res["ppt_path"], powerpoint.redact_paths(str(out_pptx.resolve())))
 
         fake_ppt.Presentations.Add.assert_called_once()
         fake_ppt.Presentations.Open.assert_not_called()

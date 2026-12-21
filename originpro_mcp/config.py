@@ -61,7 +61,7 @@ DEFAULT_COMMAND_TIMEOUT_SECONDS = 25.0
 MIN_USER_TIMEOUT_SECONDS = 1.0
 MAX_USER_TIMEOUT_SECONDS = 600.0
 COMMAND_WORKER_LOCK_WAIT_SECONDS = 1.0
-COM_IDLE_DETACH_SECONDS = _env_float(ORIGIN_COM_IDLE_DETACH_ENV, 1.5)
+COM_IDLE_DETACH_SECONDS = _env_float(ORIGIN_COM_IDLE_DETACH_ENV, 300.0)
 
 MAX_LABTALK_BYTES = 16_000
 MAX_COLUMN_POINTS = 10_000
@@ -75,78 +75,56 @@ PROGRESS_HEARTBEAT_TOOL_NAMES = frozenset(
     {
         "ensure_origin",
         "execute_labtalk",
-        "run_xfunction",
-        "open_project",
-        "save_project",
-        "import_delimited_text",
-        "import_multiple_files",
-        "capture_window",
-        "create_graph",
-        "linear_fit",
-        "nonlinear_fit",
-        "send_graphs_to_powerpoint",
+        "manage_project",
+        "import_data",
+        "capture_graph",
+        "plot_and_style_graph",
+        "fit_curve",
+        "batch_analyze",
+        "export_to_powerpoint",
+        "profile_project",
     }
 )
 
-# Read-only inspection, diagnostics, docs, and preferences read tools.
+# Read-only inspection, diagnostics, preview, profiling, docs, and session read tools (10 tools).
 READ_ONLY_TOOLS = frozenset(
     {
         "origin_status",
         "inspect_project",
-        "list_workbooks",
-        "list_columns",
-        "get_column_data",
-        "read_variable",
-        "list_windows",
-        "capture_window",
-        "get_system_information",
+        "inspect_worksheet",
         "inspect_graph",
-        "list_matrices",
-        "list_notes",
-        "read_note",
-        "get_origin_state",
-        "get_origin_dialogs",
-        "search_origin_knowledge",
+        "capture_graph",
+        "profile_project",
+        "search_origin_docs",
         "read_origin_document",
-        "list_origin_guides",
-        "query_origin_help",
-        "get_user_preferences",
+        "search_session_memory",
+        "read_session_memory",
     }
 )
 
-# Safe day-to-day OriginPro workflow additions (no arbitrary LabTalk/X-Function execution).
+# Safe day-to-day OriginPro workflow additions (11 tools; 21 total in 'analyze').
 ANALYZE_EXTRA_TOOLS = frozenset(
     {
         "ensure_origin",
-        "open_project",
-        "save_project",
-        "import_delimited_text",
-        "import_multiple_files",
-        "set_column_data",
-        "create_graph",
-        "set_graph_axes",
-        "linear_fit",
-        "nonlinear_fit",
-        "manage_sheet",
-        "write_note",
         "dismiss_origin_dialogs",
-        "copy_graph_ole",
-        "send_graphs_to_powerpoint",
-        "set_user_preferences",
+        "manage_project",
+        "import_data",
+        "write_worksheet",
+        "plot_and_style_graph",
+        "fit_curve",
+        "batch_analyze",
+        "export_to_powerpoint",
+        "set_style_preferences",
+        "capture_session",
     }
 )
 
 ANALYZE_TOOLS = READ_ONLY_TOOLS | ANALYZE_EXTRA_TOOLS
 
-# Arbitrary script/command execution tools gated by ORIGIN_ALLOW_EXECUTE=1 in 'analyze'.
-EXECUTE_TOOLS = frozenset(
-    {
-        "execute_labtalk",
-        "run_xfunction",
-    }
-)
+# Arbitrary script/X-Function execution tool gated by ORIGIN_ALLOW_EXECUTE=1 in 'analyze' (1 tool).
+EXECUTE_TOOLS = frozenset({"execute_labtalk"})
 
-# Optional session memory tools exposed only in 'full' / 'dev'.
+# Optional session memory tools hidden only in backward-compat 'core' profile (19 tools).
 OPTIONAL_FULL_ONLY_TOOLS = frozenset(
     {
         "search_session_memory",
@@ -160,17 +138,10 @@ UNTRUSTED_DATA_TOOLS = frozenset(
     {
         "origin_status",
         "inspect_project",
-        "list_workbooks",
-        "list_columns",
-        "get_column_data",
-        "read_variable",
-        "list_windows",
+        "inspect_worksheet",
         "inspect_graph",
-        "list_matrices",
-        "list_notes",
-        "read_note",
-        "get_origin_state",
-        "get_origin_dialogs",
+        "profile_project",
+        "execute_labtalk",
     }
 )
 

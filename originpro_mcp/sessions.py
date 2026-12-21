@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from .config import get_session_dir
-from .safety import redact_paths
+from .preferences import get_user_preferences
+from .safety import redact_paths, redact_payload
 
 _MAX_LOG_FILE_BYTES = 1_000_000
 _MAX_LOG_FILES = 64
@@ -138,15 +139,60 @@ def append_tool_call_record(
         return None
 
 
+def _house_style_path(session_dir: Path | None = None) -> Path:
+    return (session_dir or get_session_dir()) / "house_style.json"
+
+
+def _deep_merge_dict(base: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for k, v in updates.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge_dict(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def load_house_style_profile(session_dir: Path | None = None) -> dict[str, Any] | None:
+    """Load the saved redacted lab house-style profile, or None if not yet created."""
+    path = _house_style_path(session_dir)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def save_house_style_profile(
+    profile: dict[str, Any],
+    *,
+    session_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Deep-merge and save a compact, redacted lab house-style profile locally."""
+    target_dir = session_dir or get_session_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    path = _house_style_path(target_dir)
+    existing = load_house_style_profile(target_dir) or {}
+    sanitized = redact_payload(profile)
+    if not isinstance(sanitized, dict):
+        raise ValueError("House-style profile must be a dict.")
+    merged = _deep_merge_dict(existing, sanitized)
+    merged["updated_at"] = datetime.now(timezone.utc).isoformat()
+    path.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return merged
+
+
 def capture_markdown_session(
     title: str,
     summary: str,
     tags: list[str] | None = None,
     session_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Write an explicit Markdown session summary stamped with a 32-char hex record_id."""
-    clean_title = (title or "").strip()
-    clean_summary = (summary or "").strip()
+    """Write an explicit redacted Markdown session summary stamped with a 32-char hex record_id."""
+    clean_title = redact_paths((title or "").strip())
+    clean_summary = redact_paths((summary or "").strip())
     if not clean_title:
         return {"ok": False, "error": "title must be non-empty."}
     if not clean_summary:
@@ -160,7 +206,7 @@ def capture_markdown_session(
     record_id = uuid.uuid4().hex
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     slug = _SLUG_PATTERN.sub("-", clean_title.lower()).strip("-")[:40] or "session"
-    clean_tags = [str(t).strip() for t in (tags or []) if str(t).strip()][:20]
+    clean_tags = [redact_paths(str(t).strip()) for t in (tags or []) if str(t).strip()][:20]
     sha256 = hashlib.sha256(clean_summary.encode("utf-8")).hexdigest()
 
     body = (
@@ -277,6 +323,7 @@ def search_session_memory(
         "query": query,
         "record_type": record_type,
         "count": len(hits),
+        "has_house_style_profile": load_house_style_profile(target_dir) is not None,
         "results": hits,
     }
 
@@ -285,10 +332,17 @@ def read_session_memory(
     record_id: str,
     session_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Read a specific session memory record by its 32-char hex record_id."""
+    """Read a session record by 32-char hex ID, 'house_style', or 'preferences'."""
     clean_id = (record_id or "").strip().lower()
+    if clean_id == "house_style":
+        profile = load_house_style_profile(session_dir)
+        if profile is None:
+            return {"ok": False, "error": "No saved house-style profile found. Run profile_project(save_profile=True) first."}
+        return {"ok": True, "record_id": "house_style", "record_type": "house_style", "profile": profile}
+    if clean_id == "preferences":
+        return {"ok": True, "record_id": "preferences", "record_type": "preferences", "preferences": get_user_preferences()}
     if not _HEX_ID_PATTERN.match(clean_id):
-        return {"ok": False, "error": "record_id must be a 32-character lowercase hex string."}
+        return {"ok": False, "error": "record_id must be a 32-character lowercase hex string, 'house_style', or 'preferences'."}
 
     target_dir = session_dir or get_session_dir()
     for rec in _iter_records(target_dir, record_type="all"):

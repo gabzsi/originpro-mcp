@@ -504,7 +504,12 @@ def list_documents(
     docs = []
     for entry in index.entries:
         entry_col = str(entry.get("collection", "guides")).lower()
-        if norm_col and entry_col != norm_col:
+        doc_id = _entry_doc_id(entry)
+        entry_tags = [str(t).lower() for t in entry.get("tags", [])]
+        if norm_col == "quirks":
+            if doc_id != "origin_labtalk_quirks" and "quirks" not in entry_tags:
+                continue
+        elif norm_col and entry_col != norm_col:
             continue
         entry_tier = str(entry.get("knowledge_tier", "")).lower()
         if norm_tier and entry_tier != norm_tier:
@@ -591,7 +596,14 @@ def search_knowledge(
             candidate_indices.update(index.updated_doc_indices)
 
         # Filter by collection
-        if norm_col:
+        if norm_col == "quirks":
+            quirk_ids = {
+                m.doc_idx
+                for m in index.metas
+                if m.doc_id == "origin_labtalk_quirks" or "quirks" in m.tags_lower
+            }
+            candidate_indices.intersection_update(quirk_ids)
+        elif norm_col:
             allowed = index._collection_sets.get(norm_col, frozenset())
             candidate_indices.intersection_update(allowed)
 

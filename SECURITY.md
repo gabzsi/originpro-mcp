@@ -4,9 +4,9 @@
 
 `originpro-mcp` automates **OriginLab OriginPro** via the official `originpro` (`OriginExt`) Python package and Windows COM. It does **not** run OriginPro in a container or sandbox:
 
-- **Full user-account permissions**: OriginPro (and Microsoft PowerPoint, when invoked via `send_graphs_to_powerpoint`) executes with the full privileges of the signed-in Windows user account, including filesystem, clipboard, and COM access.
+- **Full user-account permissions**: OriginPro (and Microsoft PowerPoint, when invoked via `export_to_powerpoint`) executes with the full privileges of the signed-in Windows user account, including filesystem, clipboard, and COM access.
 - **No network listener by default**: The server communicates over MCP `stdio` transport with your local MCP client.
-- **AI provider egress**: Data returned by tools (worksheet slices, column headers, Notes, project names, graph PNGs, and error messages) is sent to whichever LLM/AI provider your MCP client is configured to use. Avoid reading unpublished or confidential datasets you are not authorized to share with that provider.
+- **AI provider egress**: Data returned by tools (worksheet slices, column headers, Notes, project names, graph PNG previews, and error messages) is sent to whichever LLM/AI provider your MCP client is configured to use. Avoid reading or capturing unpublished or confidential datasets you are not authorized to share with that provider.
 
 ## Prompt-Injection Risks
 
@@ -19,21 +19,21 @@ External or shared `.opju` / `.opj` projects, CSV/TXT imports, Notes windows, La
 
 Use `ORIGIN_TOOL_PROFILE` (or the `--profile` CLI flag, which takes precedence):
 
-| Profile | Capabilities |
-| --- | --- |
-| `read-only` | Inspection, status, lock-free dialog listing, PNG capture, docs search, and reading preferences only (20 tools). |
-| `analyze` *(recommended)* | `read-only` + startup, project open/save, data import, column writes, plotting, fitting, sheet/note management, safe dialog dismissal, PowerPoint/OLE export, and preferences updates (36 tools). `execute_labtalk` and `run_xfunction` remain disabled unless `ORIGIN_ALLOW_EXECUTE=1`. |
-| `core` | Backward-compatible profile with all tools except session memory (38 tools). |
-| `full` / `dev` *(current default)* | All 41 registered tools, including `execute_labtalk`, `run_xfunction`, and session memory. |
+| Profile | Count | Capabilities |
+| --- | --- | --- |
+| `read-only` | 10 | `origin_status`, `inspect_project`, `inspect_worksheet`, `inspect_graph`, `capture_graph` (inline preview only; `save_path` blocked), `profile_project` (`save_profile` forced `False`), `search_origin_docs`, `read_origin_document`, `search_session_memory`, `read_session_memory`. |
+| `analyze` *(recommended)* | 21 | `read-only` + `ensure_origin`, `dismiss_origin_dialogs`, `manage_project`, `import_data`, `write_worksheet`, `plot_and_style_graph`, `fit_curve`, `batch_analyze`, `export_to_powerpoint`, `set_style_preferences`, `capture_session`. `execute_labtalk` remains disabled unless `ORIGIN_ALLOW_EXECUTE=1`. |
+| `core` | 19 | Backward-compatible profile exposing all tools except session memory (`search_session_memory`, `read_session_memory`, `capture_session`). |
+| `full` / `dev` *(default)* | 22 | All 22 registered tools, including `execute_labtalk` (raw LabTalk and X-Functions) and session memory. |
 
 Unrecognized non-empty `ORIGIN_TOOL_PROFILE` values fail closed to `read-only`. Profile restrictions are enforced at both `tools/list` and `tools/call` dispatch.
 
 ## Environment Variables & Guardrails
 
-- **`ORIGIN_ALLOWED_DIRS`**: `os.pathsep`-delimited (`;` on Windows) list of allowed directories enforced across project open/save, data import, and PowerPoint export tools. Paths are canonicalized with `Path.resolve()` to block `..` traversal and symlink/junction escapes. Bundled documentation (`knowledge/`) remains readable independently.
+- **`ORIGIN_ALLOWED_DIRS`**: `os.pathsep`-delimited (`;` on Windows) directory allowlist enforced across all user file-path tools (`.opju`/`.opj`, data imports, `.otp`/`.otpu` templates, `capture_graph` `save_path`, and `.pptx` exports). Paths are canonicalized with `Path.resolve()` to block `..` traversal and symlink/junction escapes. Bundled docs (`knowledge/`) and `ORIGIN_SESSION_DIR` remain accessible. A startup warning is emitted to `stderr` when unset.
 - **`ORIGIN_STRICT_PREFLIGHT`**: Controls the best-effort static LabTalk/X-Function seatbelt (`1`/`strict` default blocks; `warn` allows with a warning; `0`/`off` disables). Checks for destructive window/project commands (`win -c`, `doc -d`/`-n`/`-s`/`-o`/`-p`), `run.section` / external scripts, embedded Python, OS/shell commands, and destructive file operations.
-- **`ORIGIN_MAX_ROWS` / `ORIGIN_MAX_CELLS`**: Configurable row/cell egress caps on `get_column_data` (default `10000`, maximum `10000`).
-- **Path redaction**: Local user profile paths (`C:\Users\<name>\...`, `/home/<name>/...`, `/Users/<name>/...`) and Bearer tokens are redacted from logs and error payloads.
+- **`ORIGIN_MAX_ROWS` / `ORIGIN_MAX_CELLS`**: Configurable row and total-cell egress caps enforced on `inspect_worksheet(..., include_data=True)` (default `10000`, maximum `10000`).
+- **Path & secret redaction**: Local user profile paths (`C:\Users\<name>\...`, `/home/<name>/...`, `/Users/<name>/...`), Bearer tokens, and common `API_KEY=`/`TOKEN=`/`SECRET=`/`PASSWORD=` patterns are redacted from session logs, summaries, house-style profiles, and error payloads.
 
 ## Pre-Flight Seatbelt Limitations
 
@@ -41,9 +41,10 @@ The static regex checks in `originpro_mcp/safety.py` are a **best-effort seatbel
 
 ## File Overwrites & PowerPoint / OLE Export
 
-- `save_project` refuses to overwrite an existing `.opju` / `.opj` file on Save As unless `overwrite=True` is explicitly passed (saving the currently open project in place with `path=""` writes directly to that active file).
-- `send_graphs_to_powerpoint` refuses to silently overwrite an existing `.pptx` / `.ppt` file when `append=False` and `save=True` unless `overwrite=True` is passed. When `append=True`, it opens the existing deck and appends slides.
-- `copy_graph_ole` overwrites the current Windows clipboard content with the copied OLE graph object.
+- `manage_project(action="save", path=...)` refuses to overwrite an existing `.opju` / `.opj` file on Save As unless `overwrite=True` or `backup_copy=True` is explicitly passed.
+- `capture_graph(..., save_path=...)` refuses interactive overwrite prompts (`ask`); it enforces explicit non-interactive `overwrite_policy` (`skip`, `rename`, or `replace`).
+- `export_to_powerpoint` refuses to silently overwrite an existing `.pptx` / `.ppt` file when `append=False`, `update_existing=False`, and `save=True` unless `overwrite=True` or `backup_copy=True` is passed.
+- `export_to_powerpoint(mode="clipboard")` overwrites the current Windows clipboard content with the copied OLE graph object.
 
 ## Isolation for Unattended Runs
 

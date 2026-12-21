@@ -9,3 +9,10 @@ dist/
 build/
 .pytest_cache/
 .mypy_cache/
+*.pxp
+*.opju
+*.opj
+*.pptx
+tool-calls-*.jsonl
+*.log
+sessions/

@@ -102,7 +102,10 @@ $ConfigObj = [ordered]@{
             cwd = $RepoRoot
             env = [ordered]@{
                 PYTHONDONTWRITEBYTECODE = "1"
-                ORIGIN_TOOL_PROFILE = "full"
+                ORIGIN_TOOL_PROFILE = "analyze"
+                ORIGIN_STRICT_PREFLIGHT = "1"
+                # Optional: restrict file access to semicolon-separated folders
+                # ORIGIN_ALLOWED_DIRS = "C:\Path\To\Data"
             }
         }
     }
@@ -118,7 +121,8 @@ $CodexConfig = @(
     "command = $TomlCommand",
     'args = ["-B", "-m", "originpro_mcp"]',
     "cwd = $TomlCwd",
-    'env = { PYTHONDONTWRITEBYTECODE = "1", ORIGIN_TOOL_PROFILE = "full" }',
+    '# Optional: add ORIGIN_ALLOWED_DIRS = "C:\\Path\\To\\Data" (semicolon-separated) to scope file access.',
+    'env = { PYTHONDONTWRITEBYTECODE = "1", ORIGIN_TOOL_PROFILE = "analyze", ORIGIN_STRICT_PREFLIGHT = "1" }',
     ""
 ) -join "`r`n"
 [System.IO.File]::WriteAllText($CodexConfigPath, $CodexConfig, $Utf8NoBom)

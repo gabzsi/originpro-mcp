@@ -94,6 +94,10 @@ _WIN_USER_PATH_RE = re.compile(r"([A-Za-z]:\\+Users\\+)([^\\/\s\"'<>|;,]+)", re.
 _WIN_USER_FWD_RE = re.compile(r"([A-Za-z]:/+Users/+)([^\\/\s\"'<>|;,]+)", re.IGNORECASE)
 _POSIX_HOME_RE = re.compile(r"(/(?:home|Users)/)([^/\s\"'<>|;,]+)")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+_ENV_SECRET_RE = re.compile(
+    r"(\b[A-Z0-9_]*(?:API_KEY|ACCESS_KEY|SECRET|TOKEN|PASSWORD|PASSWD)\s*[:=]\s*)([^\s\"',;]+)",
+    re.IGNORECASE,
+)
 
 
 def _strip_labtalk_line_comments(script: str) -> str:
@@ -236,6 +240,7 @@ def redact_paths(text: str) -> str:
     redacted = _WIN_USER_FWD_RE.sub(r"\1<redacted>", redacted)
     redacted = _POSIX_HOME_RE.sub(r"\1<redacted>", redacted)
     redacted = _BEARER_RE.sub(r"\1<redacted>", redacted)
+    redacted = _ENV_SECRET_RE.sub(r"\1<redacted>", redacted)
     return redacted
 
 

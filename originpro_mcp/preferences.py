@@ -12,10 +12,12 @@ from .config import get_preferences_path
 
 DEFAULT_PREFERENCES: dict[str, Any] = {
     "figure_defaults": {
+        "font_family": "Arial",
         "axis_title_font_size": 31,
         "axis_tick_font_size": 26,
         "show_top_right_axes": True,
         "top_right_ticks": False,
+        "tick_direction": "in",
         "line_width": 3.0,
         "symbol_kind": 20,
         "symbol_interior": 0,
@@ -44,6 +46,107 @@ DEFAULT_PREFERENCES: dict[str, Any] = {
         ],
     },
 }
+
+PUBLICATION_PRESETS: dict[str, dict[str, Any]] = {
+    "acs_single": {
+        "page_width_in": 3.25,
+        "page_height_in": 2.5,
+        "font_family": "Arial",
+        "axis_tick_font_size": 8,
+        "axis_title_font_size": 9,
+        "legend_font_size": 8,
+        "line_width": 1.5,
+        "symbol_size": 5,
+        "tick_direction": "in",
+        "show_top_right_axes": True,
+        "top_right_ticks": False,
+        "legend_frame": False,
+    },
+    "acs_double": {
+        "page_width_in": 7.0,
+        "page_height_in": 4.5,
+        "font_family": "Arial",
+        "axis_tick_font_size": 9,
+        "axis_title_font_size": 10,
+        "legend_font_size": 9,
+        "line_width": 1.75,
+        "symbol_size": 6,
+        "tick_direction": "in",
+        "show_top_right_axes": True,
+        "top_right_ticks": False,
+        "legend_frame": False,
+    },
+    "nature_single": {
+        "page_width_in": 3.5,
+        "page_height_in": 2.6,
+        "font_family": "Arial",
+        "axis_tick_font_size": 7,
+        "axis_title_font_size": 8,
+        "legend_font_size": 7,
+        "line_width": 1.25,
+        "symbol_size": 4,
+        "tick_direction": "in",
+        "show_top_right_axes": False,
+        "top_right_ticks": False,
+        "legend_frame": False,
+    },
+    "nature_double": {
+        "page_width_in": 7.2,
+        "page_height_in": 4.6,
+        "font_family": "Arial",
+        "axis_tick_font_size": 8,
+        "axis_title_font_size": 9,
+        "legend_font_size": 8,
+        "line_width": 1.5,
+        "symbol_size": 5,
+        "tick_direction": "in",
+        "show_top_right_axes": False,
+        "top_right_ticks": False,
+        "legend_frame": False,
+    },
+}
+
+
+def resolve_style_preset(
+    preset_name: str = "default",
+    *,
+    house_style: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Resolve merged figure_defaults + color_palettes for a preset name."""
+    norm = (preset_name or "default").strip().lower()
+    prefs = get_user_preferences()
+    fig = copy.deepcopy(prefs.get("figure_defaults", {}))
+    palettes = copy.deepcopy(prefs.get("color_palettes", {}))
+
+    if norm in PUBLICATION_PRESETS:
+        fig = _deep_merge(fig, PUBLICATION_PRESETS[norm])
+    elif norm == "house_style" and isinstance(house_style, dict):
+        hs_fig = house_style.get("figure_defaults")
+        if isinstance(hs_fig, dict):
+            fig = _deep_merge(fig, hs_fig)
+        hs_pal = house_style.get("color_palettes")
+        if isinstance(hs_pal, dict):
+            palettes = _deep_merge(palettes, hs_pal)
+        # Allow flat style dicts returned directly by profile_project
+        for key in (
+            "font_family",
+            "axis_tick_font_size",
+            "axis_title_font_size",
+            "legend_font_size",
+            "line_width",
+            "symbol_kind",
+            "symbol_size",
+            "page_width_in",
+            "page_height_in",
+            "tick_direction",
+            "show_top_right_axes",
+            "top_right_ticks",
+            "legend_frame",
+        ):
+            if key in house_style and house_style[key] is not None:
+                fig[key] = copy.deepcopy(house_style[key])
+
+    return {"figure_defaults": fig, "color_palettes": palettes, "preset": norm}
 
 
 def _deep_merge(base: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:

@@ -94,7 +94,7 @@ def attach() -> bool:
                 python_pkg_dir=fake_pkg,
             )
 
-            self.assertEqual(summary["guides"], 5)
+            self.assertEqual(summary["guides"], 6)
             self.assertGreaterEqual(summary["manuals"], 5)
             self.assertEqual(summary["breakdown"]["python_api"], 1)
             self.assertEqual(summary["breakdown"]["xfunctions"], 1)
@@ -241,9 +241,9 @@ gl = op.new_graph()
                 offline_only=True,
                 cache_dir=cache_dir,
             )
-            self.assertEqual(summary["guides"], 5)
+            self.assertEqual(summary["guides"], 6)
             self.assertEqual(summary["manuals"], 0)
-            self.assertEqual(summary["total_documents"], 5)
+            self.assertEqual(summary["total_documents"], 6)
             manifest_path = out_dir / "manifest.json"
             self.assertTrue(manifest_path.is_file())
 

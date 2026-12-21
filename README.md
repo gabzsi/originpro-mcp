@@ -1,116 +1,83 @@
 # originpro-mcp
 
-Windows MCP (Model Context Protocol) server for **OriginLab OriginPro** automation via the official `originpro` (`OriginExt`) Python package and COM.
+Fast, token-efficient, research-safe Windows MCP (Model Context Protocol) server for **OriginLab OriginPro** automation via the official `originpro` (`OriginExt`) Python package and COM — with **zero Origin Start/Stop bridge app required**.
 
-## What Makes It Different
+## Highlights
 
-- **Editable PowerPoint / OLE graph export**: `copy_graph_ole` copies graphs to the clipboard as editable OLE objects, and `send_graphs_to_powerpoint` builds slides with up to 30 centered, aspect-ratio-preserved OLE Origin graphs directly in Microsoft PowerPoint (double-click in PowerPoint to edit inside OriginPro).
-- **No Origin Start/Stop bridge app required**: Connects directly to OriginPro via official `originpro` + COM on a dedicated serialized STA thread — no separate launcher/bridge utility or manual Origin plugin server to keep running.
-
-## Features
-
-- **Safe COM serialization**: Dedicated worker thread with `pythoncom.CoInitialize()` / `CoUninitialize()`, bounded timeouts, idle COM auto-detach, and an unknown-outcome lock hold so mutating calls never overlap.
-- **Non-intrusive startup**: `origin_status` never launches OriginPro; `ensure_origin` attaches to a running instance or launches `Origin64.exe` without stealing focus.
-- **Lock-free dialog diagnostics**: `get_origin_state` and `get_origin_dialogs` inspect Origin processes and modal dialogs via Win32 without acquiring COM or worker locks. `dismiss_origin_dialogs` only clicks `Cancel`/`Close` (or `OK` if requested) or posts `WM_CLOSE`—never `Save`, `Yes`, or `Delete`.
-- **Progress heartbeats**: Long-running tools emit 2-second MCP progress notifications when a `progressToken` is supplied.
-- **Bundled Markdown knowledge**: Deterministic SHA-256 verified heading-aware search and bounded document reader, plus `scripts/update_knowledge.py` to refresh local OriginPro reference manuals into `.local/knowledge/`.
-- **Session memory**: Bounded, sanitized JSONL tool-call logging and explicit Markdown session summaries.
-- **Linux/headless introspection ready**: Windows-only modules (`originpro`, `pywin32`, `win32com`, `pythoncom`, `ctypes.WINFUNCTYPE`) are imported lazily so `initialize` and `tools/list` work cleanly on non-Windows hosts or without OriginPro installed.
+- **Zero bridge app required**: Connects directly to OriginPro via official `originpro` + COM on a single persistent STA worker thread (`pythoncom.CoInitialize()` / `CoUninitialize()`) with warm handle reuse, pre-dispatch reconnect recovery, bounded timeouts, and structured modal-dialog diagnostics.
+- **Low-latency batched workflows**: Bulk file import (`from_file`) and whole-column vector transfers (`from_list` / `to_list`), single-transaction batched graph styling ending in one `doc -uw;` redraw, report-free `NLFit.result()` fitting by default, and a single-call `batch_analyze` helper returning compact summary tables.
+- **Verification-first readback**: Mutating LabTalk scripts use a completion sentinel to detect silent mid-script halts; graph styling verifies actual axis limits/scales/titles and flags mismatches; saved `.opju`, image, and `.pptx` outputs are verified to exist and be non-empty.
+- **Fast visual self-correction loop**: `capture_graph` renders graphs or layout windows using fast preview defaults (`120 DPI`, `1000 px`, Speed Mode on, fast 3D anti-aliasing) to minimize latency and vision token cost, and supports explicit non-sticky `expGraph` publication exports (`300–600 DPI`, Speed Mode off, `png`/`pdf`/`svg`/`tif`/`eps`).
+- **Editable PowerPoint / OLE round-trip**: `export_to_powerpoint` creates new decks, inserts at a target slide index/position, refreshes previously exported tagged slides in place (`update_existing=True`), refuses silent overwrites (supporting `backup_copy=True`), detects graphs with **Master Page** elements upfront (falling back to high-DPI PNG instead of crashing), verifies non-empty `.pptx` output, and deterministically cleans up PowerPoint COM references.
+- **Intelligence layer**: `profile_project` summarizes `.opju`/`.opj` conventions and saves a redacted lab house-style profile locally; `capture_session` / `search_session_memory` / `read_session_memory` persist redacted JSONL logs and Markdown notes; `search_origin_docs` queries an in-memory cached index over bundled guides, optional local manuals, and a curated **11-trap Origin/LabTalk quirks guide**.
+- **Lean 22-tool surface & headless CI ready**: Windows-only modules (`originpro`, `pywin32`, `win32com`, `pythoncom`, `ctypes.WINFUNCTYPE`) are imported lazily so `initialize` and `tools/list` run cleanly on Linux or without OriginPro installed.
 
 ## Compatibility
 
-- **Tested on**: Windows with **OriginPro 2025** and Python 3.10–3.12 (unit tests run on both `windows-latest` and `ubuntu-latest` in CI).
+- **Directly verified on**: Windows with **OriginPro 2025** and Python 3.10–3.14 (offline CI runs on both `windows-latest` and `ubuntu-latest` for Python 3.10 and 3.12).
 - **Expected compatibility**: Newer OriginPro releases supporting the official `originpro` (`OriginExt`) package and COM automation are expected to work, though only **OriginPro 2025** has been directly tested here.
-- **Microsoft PowerPoint**: Optional; required only for `send_graphs_to_powerpoint` on Windows.
-- **Python**: 3.10+ (`mcp>=1.30.0,<2`; `originpro>=1.1` and `pywin32>=308` are guarded with `; sys_platform == 'win32'`).
+- **Microsoft PowerPoint**: Optional; required only for `export_to_powerpoint(mode="deck")` on Windows.
+- **Python & MCP SDK**: Python 3.10+, pinned to `mcp>=1.30.0,<2` (staying on the security-patched 1.x line covering `CVE-2026-116684`, `CVE-2026-115563` / `GHSA-qx49-fqc8-xw99`, `CVE-2026-116685`, `CVE-2026-116686`, and `CVE-2026-109527` / `GHSA-fmmv-w9g8-j3gc` rather than silently adopting breaking `mcp>=2` protocol changes). `originpro>=1.1` and `pywin32>=308` use `; sys_platform == 'win32'`.
 
-## Security & Profiles
-
-See [SECURITY.md](SECURITY.md) for the full trust model, prompt-injection notes, pre-flight seatbelt limitations, PowerPoint/OLE overwrite behavior, and OS-level isolation guidance.
-
-The server defaults to `full` for backward compatibility, **but `analyze` or `read-only` is recommended for daily use**:
-
-- `read-only`: Inspection, status, dialog listing, PNG capture, docs search, and preferences read only (20 tools).
-- `analyze` *(recommended)*: `read-only` + startup, project open/save, data import, column writes, plotting, fitting, sheet/note management, safe dialog dismissal, PowerPoint/OLE export, and preferences updates (36 tools). Arbitrary `execute_labtalk` and `run_xfunction` stay disabled unless `ORIGIN_ALLOW_EXECUTE=1`.
-- `core`: Backward-compatible profile hiding session memory tools (38 tools).
-- `full` / `dev`: All 41 registered tools (default when `ORIGIN_TOOL_PROFILE` is unset).
-
-Override the profile on the command line with `--profile <name>` (takes precedence over `ORIGIN_TOOL_PROFILE`). Profile limits are enforced at both `tools/list` and `tools/call`. Unrecognized `ORIGIN_TOOL_PROFILE` values fail closed to `read-only`.
-
-## Setup (Windows)
-
-Run the setup script from PowerShell:
+## Quickstart (Windows)
 
 ```powershell
 .\setup.ps1
 ```
 
-This creates `.venv`, installs `originpro-mcp` in editable mode (`pip install -e .`), builds the local knowledge corpus in `.local/knowledge/` (pass `-SkipKnowledge` to skip), and generates `.local/mcp-config.example.json` and `.local/mcp-config.codex.toml`.
+This creates `.venv`, installs `originpro-mcp` in editable mode (`pip install -e .`), optionally builds local reference manuals in `.local/knowledge/` (pass `-SkipKnowledge` to skip), and generates ready-to-copy MCP snippets recommending `ORIGIN_TOOL_PROFILE=analyze`:
 
-To install into your system Python instead (or specify a custom Python executable):
+- `.local/mcp-config.example.json`
+- `.local/mcp-config.codex.toml`
+
+Or run directly via `uvx` (without publishing to PyPI):
 
 ```powershell
-.\setup.ps1 -UseSystemPython
-# or
-.\setup.ps1 -PythonExe "C:\Path\To\python.exe"
+uvx --from git+https://github.com/gabzsi/originpro-mcp originpro-mcp-server --profile analyze
 ```
 
-## MCP Client Configuration
+## Security & Tool Profiles
 
-Add the following to your MCP client configuration (recommended `analyze` profile with directory scoping):
+See [SECURITY.md](SECURITY.md) for the full trust model, prompt-injection framing, AI provider egress notes, pre-flight seatbelt limitations, overwrite rules, and OS-level isolation guidance.
 
-```json
-{
-  "mcpServers": {
-    "originpro": {
-      "command": "C:\\Users\\<you>\\Desktop\\originpro-mcp\\.venv\\Scripts\\python.exe",
-      "args": ["-B", "-m", "originpro_mcp", "--profile", "analyze"],
-      "env": {
-        "ORIGIN_ALLOWED_DIRS": "C:\\Users\\<you>\\Documents\\OriginData",
-        "ORIGIN_STRICT_PREFLIGHT": "1"
-      }
-    }
-  }
-}
-```
+The server defaults to `full` for backward compatibility, **but `analyze` or `read-only` is recommended for everyday use**:
 
-Or run via the installed console script: `originpro-mcp --profile analyze`.
+| Profile | Tools | Description |
+| --- | --- | --- |
+| `read-only` | 10 | Inspection, lock-free diagnostics, inline PNG previews (`save_path` blocked), read-only `profile_project`, cached docs/quirks, and session memory reads. |
+| `analyze` *(recommended)* | 21 | `read-only` + startup, safe dialog dismissal, project open/save, data import, bulk column/sheet/note writes, batched plotting/styling, report-free fitting, `batch_analyze`, PowerPoint/OLE export, style prefs, and session capture. `execute_labtalk` stays disabled unless `ORIGIN_ALLOW_EXECUTE=1`. |
+| `core` | 19 | Backward-compatible profile hiding session memory tools. |
+| `full` / `dev` *(default)* | 22 | All 22 tools, including `execute_labtalk` (raw LabTalk and X-Functions). |
 
-## Environment Variables
+Override on the CLI with `--profile <name>` (takes precedence over `ORIGIN_TOOL_PROFILE`). Unrecognized `ORIGIN_TOOL_PROFILE` values fail closed to `read-only`. Restrictions are enforced at both `tools/list` and `tools/call`.
+
+## Tool Reference (22 tools)
+
+- **Status, Startup, Dialogs & Project**: `origin_status` (`read-only`), `ensure_origin`, `dismiss_origin_dialogs`, `manage_project`
+- **Inspection & Data**: `inspect_project` (`read-only`), `inspect_worksheet` (`read-only`), `import_data`, `write_worksheet`
+- **Graphing, Preview, Fitting & Batch**: `inspect_graph` (`read-only`), `plot_and_style_graph`, `capture_graph` (`read-only` inline preview), `fit_curve`, `batch_analyze`
+- **PowerPoint / OLE**: `export_to_powerpoint`
+- **House Style & Preferences**: `profile_project` (`read-only` when `save_profile=False`), `set_style_preferences`
+- **Cached Docs & Curated Quirks**: `search_origin_docs` (`read-only`), `read_origin_document` (`read-only`)
+- **Session Memory**: `search_session_memory` (`read-only`), `read_session_memory` (`read-only`), `capture_session`
+- **Gated Raw Execution**: `execute_labtalk` (`full`/`dev`, or `analyze` with `ORIGIN_ALLOW_EXECUTE=1`)
+
+## Key Environment Variables
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `ORIGIN_PRO_EXE` | Auto-detected under `C:\Program Files\OriginLab` | Explicit path to `Origin64.exe` or `Origin.exe`. |
-| `ORIGIN_TOOL_PROFILE` | `full` | `read-only`, `analyze` (recommended), `core`, `full`, or `dev`. Unrecognized values fail closed to `read-only`. Overridden by `--profile`. |
-| `ORIGIN_ALLOW_EXECUTE` | unset (`0`) | Set to `1` to enable `execute_labtalk` and `run_xfunction` inside the `analyze` profile. |
-| `ORIGIN_STRICT_PREFLIGHT` | `1` (`strict`) | Best-effort static seatbelt for LabTalk/X-Function calls: `1`/`strict` blocks, `warn` allows with warning, `0`/`off` disables. Not a sandbox. |
-| `ORIGIN_ALLOWED_DIRS` | unset | `os.pathsep`-delimited (`;` on Windows) directory allowlist enforced across project open/save, data import, and PowerPoint export. Bundled docs remain readable. |
-| `ORIGIN_MAX_ROWS` | `10000` | Maximum rows returned per `get_column_data` read (1 to 10,000). |
-| `ORIGIN_MAX_CELLS` | `10000` | Maximum cells returned per `get_column_data` read (1 to 10,000). |
-| `ORIGIN_KNOWLEDGE_DIR` | `.local/knowledge` (if `manifest.json` exists) or `knowledge/` | Override directory for Markdown knowledge documents and `manifest.json`. |
-| `ORIGIN_SESSION_DIR` | `%LOCALAPPDATA%\originpro-mcp\sessions` | Override directory for JSONL tool-call logs and Markdown session summaries. |
-| `ORIGIN_PREFERENCES_PATH` | `%LOCALAPPDATA%\originpro-mcp\preferences.json` | Override path for persistent figure defaults and publication color palettes. |
-| `ORIGIN_COM_IDLE_DETACH_SECONDS` | `1.5` | Seconds of inactivity before detaching COM proxy so OriginPro can close cleanly. |
-
-## Tool Overview (41 tools in `full`/`dev`, 38 in `core`, 36 in `analyze`, 20 in `read-only`)
-
-- **Inspection & Status (`read-only`)**: `origin_status`, `inspect_project`, `list_workbooks`, `list_columns`, `get_column_data`, `read_variable`, `list_windows`, `capture_window`, `get_system_information`, `inspect_graph`, `list_matrices`, `list_notes`, `read_note`, `get_origin_state`, `get_origin_dialogs` (`include_uia=True`), `get_user_preferences`
-- **Knowledge (`read-only`)**: `search_origin_knowledge`, `query_origin_help`, `read_origin_document`, `list_origin_guides`
-- **Analysis & Export (`analyze` adds)**: `ensure_origin`, `open_project`, `save_project`, `import_delimited_text`, `import_multiple_files`, `set_column_data`, `create_graph`, `set_graph_axes`, `linear_fit`, `nonlinear_fit`, `manage_sheet`, `write_note`, `dismiss_origin_dialogs`, `copy_graph_ole`, `send_graphs_to_powerpoint`, `set_user_preferences`
-- **Script Execution (`core`/`full`/`dev`, or `analyze` with `ORIGIN_ALLOW_EXECUTE=1`)**: `execute_labtalk`, `run_xfunction`
-- **Session Memory (`full`/`dev`)**: `search_session_memory`, `read_session_memory`, `capture_session`
-
-## Refreshing Local Knowledge Manuals
-
-Run `scripts/update_knowledge.py` to populate or update `.local/knowledge/` with OriginPro reference manuals (queried via `query_origin_help`):
-
-```powershell
-.\.venv\Scripts\python.exe scripts\update_knowledge.py
-```
+| `ORIGIN_PRO_EXE` | Auto-detected | Explicit path to `Origin64.exe` or `Origin.exe`. |
+| `ORIGIN_TOOL_PROFILE` | `full` | `read-only`, `analyze` (recommended), `core`, `full`, or `dev`. Overridden by `--profile`. |
+| `ORIGIN_ALLOW_EXECUTE` | unset (`0`) | Set to `1` to enable `execute_labtalk` inside `analyze`. |
+| `ORIGIN_STRICT_PREFLIGHT` | `1` (`strict`) | Best-effort static seatbelt for LabTalk/X-Functions (`1`/`strict`, `warn`, or `0`/`off`). Not a sandbox. |
+| `ORIGIN_ALLOWED_DIRS` | unset | Semicolon-separated (`os.pathsep`) directory allowlist enforced on all user file-path tools. Emits stderr warning if unset. |
+| `ORIGIN_MAX_ROWS` / `ORIGIN_MAX_CELLS` | `10000` | Row and total-cell caps for `inspect_worksheet(..., include_data=True)`. |
+| `ORIGIN_COM_IDLE_DETACH_SECONDS` | `300` | Seconds of inactivity before detaching the warm persistent COM handle. |
+| `ORIGIN_KNOWLEDGE_DIR` | `.local/knowledge` or `knowledge/` | Override Markdown docs directory. |
+| `ORIGIN_SESSION_DIR` | `%LOCALAPPDATA%\originpro-mcp\sessions` | Override directory for JSONL logs, session summaries, and `house_style.json`. |
+| `ORIGIN_PREFERENCES_PATH` | `%LOCALAPPDATA%\originpro-mcp\preferences.json` | Override path for persistent figure defaults and palettes. |
 
 ## Running Tests
-
-Run the offline unit test suite (uses mocks for COM/OriginPro so it runs without OriginPro open and on Linux):
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
