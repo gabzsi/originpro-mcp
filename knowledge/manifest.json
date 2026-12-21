@@ -114,8 +114,8 @@
         "sta",
         "com"
       ],
-      "summary": "11 high-signal OriginPro/LabTalk traps: legend coords, plotxy brackets, bar axis swap, -w vs -wp, -pfp/-pfc, sticky expGraph, Master Page OLE, Speed Mode, report-free NLFit, overwrite flags, and STA COM.",
-      "sha256": "9cc85c0187ca2f08cac50deb55ed7bd7827661998807d0bc93b1eccbf7509300"
+      "summary": "12 high-signal OriginPro/LabTalk traps: legend coords, plotxy brackets, bar axis swap, -w vs -wp, -pfp/-pfc, sticky expGraph, Master Page OLE, Speed Mode, report-free NLFit, overwrite flags, STA COM, and tr.OpenGLGraph.AntiAlias (3D OpenGL only).",
+      "sha256": "182525df0ccd05cee310921fd364de2500ecfbffffc38202bfdaf83246691ec5"
     }
   ]
 }

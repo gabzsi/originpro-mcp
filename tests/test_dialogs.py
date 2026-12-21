@@ -377,6 +377,61 @@ class TestDialogs(unittest.TestCase):
             self.assertTrue(dialogs.show_window_no_activate(555))
         dll.user32.ShowWindow.assert_called_once_with(555, dialogs._SW_SHOWNOACTIVATE)
 
+    def test_scan_origin_toasts_and_messages_log_diff_and_headless_noop(self) -> None:
+        # Headless/non-Windows clean no-op
+        with patch.object(dialogs, "_windll", return_value=None):
+            self.assertEqual(dialogs.scan_origin_toasts(), [])
+            self.assertEqual(dialogs.read_origin_messages_log_text(), "")
+
+        pink_msg = (
+            "expGraph:X-Function failed to execute! Failed to resolve tree node, "
+            "VarName = tr, VarValue = <unassigned>, fail to get node from path: AntiAlias"
+        )
+        windows = [
+            _FakeWindow(501, 2000, "origin64.exe", title="OriginPro 2025", class_name="OriginMain"),
+            _FakeWindow(502, 2000, "origin64.exe", title="Messages Log", class_name="Afx:Log", owner=501),
+            _FakeWindow(
+                503,
+                2000,
+                "origin64.exe",
+                title=pink_msg,
+                class_name="OriginNotification",
+                owner=501,
+                ex_style=dialogs._WS_EX_TOOLWINDOW | dialogs._WS_EX_TOPMOST,
+            ),
+        ]
+        dll = _make_fake_windll(windows)
+        dll.user32.EnumChildWindows.return_value = 1
+        pid_to_img = {w.pid: w.image for w in windows}
+        with (
+            patch.object(dialogs, "_windll", return_value=dll),
+            patch.object(dialogs, "WINFUNCTYPE", return_value=lambda fn: fn),
+            patch.object(dialogs, "_process_image_name", side_effect=lambda p: pid_to_img.get(p, "")),
+        ):
+            toasts = dialogs.scan_origin_toasts(pids=[2000])
+        self.assertEqual(len(toasts), 1)
+        self.assertEqual(toasts[0]["hwnd"], 503)
+        self.assertIn("AntiAlias", toasts[0]["errors"][0])
+
+        # Rolling buffer diffing
+        self.assertEqual(dialogs.diff_messages_log("a\nb\n", "a\nb\nc\n"), "c\n")
+        self.assertEqual(dialogs.diff_messages_log("a\nb\nc", "b\nc\nError: boom"), "Error: boom")
+        self.assertEqual(dialogs.diff_messages_log("same", "same"), "")
+
+        # Messages Log child Edit reader
+        log_parent = _FakeWindow(601, 2000, "origin64.exe", title="Messages Log", class_name="Afx:Log")
+        log_edit = _FakeWindow(602, 2000, "origin64.exe", title="Line 1\nError: bad", class_name="RichEdit20W")
+        dll2 = _make_fake_windll([log_parent, log_edit])
+        dll2.user32.EnumWindows.side_effect = lambda cb, _lp: (cb(601, 0), 1)[1]
+        dll2.user32.EnumChildWindows.side_effect = lambda hwnd, cb, _lp: (cb(602, 0), 1)[1] if hwnd == 601 else 1
+        with (
+            patch.object(dialogs, "_windll", return_value=dll2),
+            patch.object(dialogs, "WINFUNCTYPE", return_value=lambda fn: fn),
+            patch.object(dialogs, "_process_image_name", return_value="origin64.exe"),
+        ):
+            log_text = dialogs.read_origin_messages_log_text(pids=[2000])
+        self.assertIn("Error: bad", log_text)
+
 
 if __name__ == "__main__":
     unittest.main()

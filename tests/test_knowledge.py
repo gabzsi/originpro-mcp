@@ -597,10 +597,15 @@ class TestKnowledge(unittest.TestCase):
                 self.assertNotIn("Stale Guide", read_ess["content"])
                 self.assertIn("LabTalk", read_ess["content"])
 
-                # Bundled quirks guide reads directly
+                # Bundled quirks guide reads directly and is searchable by document_id in collection='all'
                 read_quirks = knowledge.read_document("origin_labtalk_quirks")
                 self.assertTrue(read_quirks["ok"])
                 self.assertIn("Master Page", read_quirks["content"])
+
+                hit_by_id = knowledge.search_knowledge("origin_labtalk_quirks", collection="all")
+                self.assertTrue(hit_by_id["ok"])
+                self.assertGreaterEqual(hit_by_id["count"], 1)
+                self.assertEqual(hit_by_id["results"][0]["document_id"], "origin_labtalk_quirks")
 
 
 if __name__ == "__main__":

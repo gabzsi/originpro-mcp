@@ -464,16 +464,41 @@ class TestBatchedWorkflowsAndVerification(unittest.TestCase):
             self.assertTrue(prev["verified"])
             cmd = str(mock_op.lt_exec.call_args.args[0])
             self.assertIn("tr.SpeedMode:=1", cmd)
-            self.assertIn("tr.AntiAlias:=1", cmd)
+            self.assertNotIn("tr.AntiAlias", cmd)
+            self.assertNotIn("tr.OpenGLGraph.AntiAlias", cmd)
             self.assertIn("tr2.png.dots:=120", cmd)
 
-            # Publication defaults: 300 DPI, 2000 px, Speed Mode off
+            # Publication defaults: 300 DPI, 2000 px, Speed Mode off (2D graph still omits OpenGLGraph.AntiAlias)
+            mock_op.lt_exec.reset_mock()
             pub = bridge.capture_graph(graph_name="Graph1", mode="publication", return_image=False)
             self.assertEqual(pub["dpi"], 300)
             self.assertEqual(pub["width_requested"], 2000)
             self.assertFalse(pub["speed_mode"])
             self.assertFalse(pub["fast_3d_aa"])
+            self.assertFalse(pub["is_3d_opengl"])
             self.assertNotIn("image_base64", pub)
+            pub_cmd = str(mock_op.lt_exec.call_args.args[0])
+            self.assertNotIn("tr.AntiAlias", pub_cmd)
+            self.assertNotIn("tr.OpenGLGraph.AntiAlias", pub_cmd)
+
+            # 3D OpenGL graph uses tr.OpenGLGraph.AntiAlias:=2 (preview) / :=1 (publication)
+            mock_3d_layer = MagicMock()
+            mock_3d_layer.get_int.side_effect = lambda k: 1 if k == "is3DGL" else 0
+            mock_gp.__iter__.side_effect = lambda: iter([mock_3d_layer])
+            mock_op.lt_exec.reset_mock()
+            prev_3d = bridge.capture_graph(graph_name="Graph1", mode="preview", return_image=False)
+            self.assertTrue(prev_3d["is_3d_opengl"])
+            cmd_3d_prev = str(mock_op.lt_exec.call_args.args[0])
+            self.assertNotIn("tr.AntiAlias", cmd_3d_prev)
+            self.assertIn("tr.OpenGLGraph.AntiAlias:=2", cmd_3d_prev)
+
+            mock_op.lt_exec.reset_mock()
+            pub_3d = bridge.capture_graph(graph_name="Graph1", mode="publication", return_image=False)
+            self.assertTrue(pub_3d["is_3d_opengl"])
+            cmd_3d_pub = str(mock_op.lt_exec.call_args.args[0])
+            self.assertNotIn("tr.AntiAlias", cmd_3d_pub)
+            self.assertIn("tr.OpenGLGraph.AntiAlias:=1", cmd_3d_pub)
+            mock_gp.__iter__.side_effect = lambda: iter([])
 
             # Interactive 'ask' policy rejected
             self.assertFalse(bridge.capture_graph(overwrite_policy="ask")["ok"])
@@ -667,6 +692,7 @@ class TestIntelligenceLayer(unittest.TestCase):
             "NLFit.result()",
             "ask",
             "STA",
+            "tr.OpenGLGraph.AntiAlias",
         ):
             self.assertIn(marker, doc["content"])
 
@@ -679,6 +705,168 @@ class TestIntelligenceLayer(unittest.TestCase):
             self.assertTrue(cached_read["ok"])
             cached_search = knowledge.search_knowledge("Master Page OLE", collection="quirks", knowledge_dir=repo_knowledge)
             self.assertTrue(cached_search["ok"])
+
+
+class TestThreeLayerErrorDetectorAndLegendReadback(unittest.TestCase):
+    def _mock_op_ctx(self, mock_op: MagicMock):
+        return (
+            patch.object(bridge, "list_origin_processes", return_value=[{"pid": 321, "visible": True}]),
+            patch.object(bridge, "get_origin_dialogs", return_value=[]),
+            patch.object(bridge, "_op", mock_op),
+            patch.object(bridge, "pythoncom", None),
+        )
+
+    def test_layer_a_com_execute_false_and_sentinel(self) -> None:
+        class _FakePO:
+            def __bool__(self) -> bool:
+                return True
+
+            def Execute(self, _script: str) -> bool:
+                return False
+
+        mock_op = MagicMock()
+        mock_op.po = _FakePO()
+        mock_op.lt_float.return_value = 0.0
+        p1, p2, p3, p4 = self._mock_op_ctx(mock_op)
+        with p1, p2, p3, p4:
+            res = bridge.execute_labtalk("expGraph;")
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["labtalk_completed"])
+        self.assertFalse(res["verified"])
+        self.assertEqual(res["origin_errors"], [])
+        self.assertFalse(res["toast_detected"])
+
+    def test_layer_b_mocked_pink_toast_forces_unverified_and_redacts_unc(self) -> None:
+        mock_op = MagicMock()
+        mock_op.po = True
+        mock_op.lt_exec.return_value = True
+        mock_op.lt_float.side_effect = lambda name: 1.0 if name == "__mcp_sentinel" else 0.0
+        mock_gp = MagicMock()
+        mock_gp.name = "Graph1"
+        mock_gp.lname = "2D Plot"
+        mock_gp.__iter__.return_value = iter([])
+
+        def _fake_save(p, **_kw):
+            Path(p).write_bytes(b"\x89PNG\r\n\x1a\nOK")
+            return p
+
+        mock_gp.save_fig.side_effect = _fake_save
+        mock_op.find_graph.return_value = mock_gp
+
+        toast = [
+            {
+                "hwnd": 909,
+                "pid": 321,
+                "class_name": "OriginToast",
+                "text": "expGraph:X-Function failed to execute! Failed to resolve tree node, VarName = tr, fail to get node from path: AntiAlias",
+                "errors": [
+                    "expGraph:X-Function failed to execute! Failed to resolve tree node, VarName = tr, fail to get node from path: AntiAlias"
+                ],
+            }
+        ]
+        p1, p2, p3, p4 = self._mock_op_ctx(mock_op)
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            patch.object(bridge, "scan_origin_toasts", return_value=toast),
+            patch.object(bridge, "read_origin_messages_log_text", return_value=""),
+        ):
+            cap = bridge.capture_graph(graph_name="Graph1", return_image=False)
+        self.assertTrue(cap["toast_detected"])
+        self.assertFalse(cap["verified"])
+        self.assertTrue(any("AntiAlias" in e for e in cap["origin_errors"]))
+
+    def test_layer_c_messages_log_diff_and_notes_errlog_cleanup(self) -> None:
+        mock_op = MagicMock()
+        mock_op.po = True
+        mock_op.lt_exec.return_value = True
+        mock_op.lt_float.side_effect = lambda name: 1.0 if name == "__mcp_sentinel" else 0.0
+
+        fake_notes = MagicMock()
+        fake_notes.name = "__mcp_errlog"
+        fake_notes.text = r"Error: cannot read \\fileserver\labshare\alice\bad.csv"
+        mock_op.find_notes.return_value = fake_notes
+
+        log_seq = iter(["old info", "old info\n#Command Error: unknown option"])
+        p1, p2, p3, p4 = self._mock_op_ctx(mock_op)
+        with (
+            p1,
+            p2,
+            p3,
+            p4,
+            patch.object(bridge, "scan_origin_toasts", return_value=[]),
+            patch.object(bridge, "read_origin_messages_log_text", side_effect=lambda **_k: next(log_seq)),
+        ):
+            res = bridge.execute_labtalk("type 1;")
+
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["verified"])
+        self.assertFalse(res["toast_detected"])
+        self.assertTrue(any("#Command Error" in e for e in res["origin_errors"]))
+        self.assertTrue(any("\\\\<redacted>" in e and "fileserver" not in e for e in res["origin_errors"]))
+        fake_notes.destroy.assert_called_once()
+
+    def test_legend_position_and_frame_readback_verification(self) -> None:
+        mock_op = MagicMock()
+        mock_op.po = True
+        mock_op.lt_exec.return_value = True
+        mock_op.lt_float.side_effect = lambda name: 1.0 if name == "__mcp_sentinel" else 0.0
+
+        lgnd_state = {"x": 2.0, "y": 4.0, "background": 1, "show": 1, "attach": 2}
+        mock_lgnd = MagicMock()
+        mock_lgnd.get_float.side_effect = lambda k: 2.0 if k == "dx" else (1.0 if k == "dy" else lgnd_state.get(k, 0.0))
+        mock_lgnd.get_int.side_effect = lambda k: lgnd_state.get(k, 0)
+
+        mock_gl = MagicMock()
+        mock_gl.xlim = (0.0, 10.0)
+        mock_gl.ylim = (0.0, 5.0)
+        mock_gl.axis.side_effect = lambda name: MagicMock(
+            title=name, limits=[0.0, 10.0] if name == "x" else [0.0, 5.0], scale=1
+        )
+        mock_gl.plot_list.return_value = [MagicMock()]
+        mock_gl.label.side_effect = lambda name: mock_lgnd if name == "Legend" else MagicMock()
+
+        mock_gp = MagicMock()
+        mock_gp.name = "Graph1"
+        mock_gp.lname = "Legend Test"
+        mock_gp.get_int.return_value = 0
+        mock_gp.get_str.return_value = ""
+        mock_gp.__iter__.side_effect = lambda: iter([mock_gl])
+        mock_op.find_graph.return_value = mock_gp
+
+        p1, p2, p3, p4 = self._mock_op_ctx(mock_op)
+        with p1, p2, p3, p4:
+            # Matching top-left + framed passes verification and emits legend.x/y BEFORE doc -uw;
+            ok_res = bridge.plot_and_style_graph(
+                graph_name="Graph1",
+                preset="none",
+                legend_position="top-left",
+                legend_frame=True,
+            )
+            self.assertTrue(ok_res["ok"])
+            self.assertTrue(ok_res["verified"])
+            self.assertEqual(ok_res["legend"]["background"], 1)
+            lt_cmd = str(mock_op.lt_exec.call_args.args[0])
+            self.assertIn("legend.background = 1;", lt_cmd)
+            self.assertIn("legend.x =", lt_cmd)
+            self.assertIn("legend.y =", lt_cmd)
+            self.assertLess(lt_cmd.index("legend.x ="), lt_cmd.index("doc -uw;"))
+
+            # Origin leaves legend unframed in top-right -> verified=False with clear mismatches
+            lgnd_state.update({"x": 8.5, "y": 4.2, "background": 0})
+            bad_res = bridge.plot_and_style_graph(
+                graph_name="Graph1",
+                preset="none",
+                legend_position="top-left",
+                legend_frame=True,
+            )
+            self.assertTrue(bad_res["ok"])
+            self.assertFalse(bad_res["verified"])
+            mismatches_text = " ".join(bad_res.get("mismatches", []))
+            self.assertIn("legend_frame", mismatches_text)
+            self.assertIn("legend_position", mismatches_text)
 
 
 if __name__ == "__main__":

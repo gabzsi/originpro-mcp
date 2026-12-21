@@ -279,12 +279,14 @@ def _export_graph_fallback_png(op: Any, gp: Any, tmpdir: Path, dpi: int) -> Path
     out_path = tmpdir / f"{gp.name}_fallback.png"
     used_expgraph = False
     try:
+        is_3d_gl = bridge._is_3d_opengl_graph(op, gp)
+        aa_arg = " tr.OpenGLGraph.AntiAlias:=1" if is_3d_gl else ""
         escaped_dir = str(tmpdir).replace('"', '""')
         cmd = (
             f'win -a "{gp.name}"; '
             f'expGraph type:=png overwrite:=replace path:="{escaped_dir}" '
             f'filename:="{gp.name}_fallback" tr1.unit:=2 tr1.width:={width_px} '
-            f'tr2.png.dots:={bound_dpi} tr.Margin:=tight tr.SpeedMode:=0 tr.AntiAlias:=2;'
+            f'tr2.png.dots:={bound_dpi} tr.Margin:=tight tr.SpeedMode:=0{aa_arg};'
         )
         lt_res = bridge._exec_labtalk_checked(op, cmd)
         if lt_res["labtalk_completed"] and out_path.is_file() and out_path.stat().st_size > 0:
@@ -652,17 +654,7 @@ def send_graphs_to_powerpoint(
                 result["warnings"] = warnings
             return result
         finally:
-            # Deterministic COM cleanup to prevent orphaned POWERPNT.EXE / Origin processes
-            if not keep_open and pres is not None:
-                try:
-                    pres.Close()
-                except Exception:
-                    pass
-            if not keep_open and created_new_ppt and ppt is not None:
-                try:
-                    ppt.Quit()
-                except Exception:
-                    pass
+            # Release child COM references and close presentation before Quit() so POWERPNT.EXE exits cleanly
             target_gps = []
             gp = None
             old_shape = None
@@ -670,7 +662,18 @@ def send_graphs_to_powerpoint(
             title_shape = None
             shape = None
             slide = None
+            if not keep_open and pres is not None:
+                try:
+                    pres.Close()
+                except Exception:
+                    pass
             pres = None
+            gc.collect()
+            if not keep_open and created_new_ppt and ppt is not None:
+                try:
+                    ppt.Quit()
+                except Exception:
+                    pass
             ppt = None
             gc.collect()
 

@@ -52,6 +52,8 @@ try:
     assert st["originpro_available"] is False
     assert dialogs.list_origin_processes() == []
     assert dialogs.get_origin_dialogs() == []
+    assert dialogs.scan_origin_toasts() == []
+    assert dialogs.read_origin_messages_log_text() == ""
     ppt_err = powerpoint.send_graphs_to_powerpoint()
     assert ppt_err["ok"] is False
 finally:
@@ -437,13 +439,21 @@ class TestPathScopingOverwriteAndPreflight(unittest.TestCase):
         self.assertEqual(ws_tagged[1]["data_trust"], safety.UNTRUSTED_DATA_TAG)
         self.assertIn("untrusted", ws_tagged[1]["data_warning"].lower())
 
-        # Path, Bearer token & env-var secret redaction
+        # Path, UNC, Bearer token & env-var secret redaction
         raw_err = (
-            r"Failed opening C:\Users\alice\secret.opju /home/bob/data.csv "
-            "Bearer abcdef123456 API_KEY=sk-live-secret999"
+            r"Failed opening C:\Users\alice\secret.opju and C:\\Users\\carol\\doc.opju "
+            r"and \\fileserver\labshare\dave\data.csv /home/bob/data.csv "
+            r"\\?\UNC\nas\team\exp.opju Bearer abcdef123456 API_KEY=sk-live-secret999"
         )
         redacted = safety.redact_paths(raw_err)
+        self.assertIn(r"C:\Users\<redacted>\secret.opju", redacted)
+        self.assertIn(r"C:\\Users\\<redacted>\\doc.opju", redacted)
+        self.assertIn(r"\\<redacted>\dave\data.csv", redacted)
+        self.assertIn(r"\\?\UNC\<redacted>\exp.opju", redacted)
         self.assertNotIn("alice", redacted)
+        self.assertNotIn("carol", redacted)
+        self.assertNotIn("fileserver", redacted)
+        self.assertNotIn("labshare", redacted)
         self.assertNotIn("bob", redacted)
         self.assertNotIn("abcdef123456", redacted)
         self.assertNotIn("sk-live-secret999", redacted)

@@ -348,20 +348,22 @@ def dismiss_origin_dialogs(
 )
 def manage_project(
     action: Annotated[
-        Literal["open", "save"],
-        Field(description="Open an existing project or save the active project."),
+        Literal["open", "save", "new"],
+        Field(description="Open an existing project, save the active project, or start a new empty project."),
     ] = "save",
     path: Annotated[
         str,
-        Field(description="Project file path (.opju/.opj/.ogwu/.oggu/.ogmu); empty saves active project in place."),
+        Field(description="Project file path (.opju/.opj/.ogwu/.oggu/.ogmu); empty saves active project in place (or used with save_first=True on action='new')."),
     ] = "",
     readonly: Annotated[bool, Field(description="Open project in read-only mode.")] = False,
     ask_save: Annotated[bool, Field(description="Prompt before replacing unsaved changes on open.")] = False,
     overwrite: Annotated[bool, Field(description="Allow replacing an existing file on Save As.")] = False,
     backup_copy: Annotated[bool, Field(description="Create a timestamped backup copy before replacing an existing file.")] = False,
+    force: Annotated[bool, Field(description="When action='new', discard unsaved non-empty project content without refusal.")] = False,
+    save_first: Annotated[bool, Field(description="When action='new', save the active project (to path if provided) before resetting.")] = False,
     timeout: Annotated[float | None, Field(ge=1.0, le=600.0, description="Operation timeout in seconds.")] = None,
 ) -> dict[str, Any]:
-    """Open or save an OriginPro project with overwrite/backup safety and non-zero file verification; use inspect_project to explore contents."""
+    """Open, save, or reset to a new OriginPro project with overwrite/backup/unsaved-content guards; use inspect_project to explore contents."""
     return bridge.manage_project(
         action=action,
         path=path,
@@ -369,6 +371,8 @@ def manage_project(
         ask_save=ask_save,
         overwrite=overwrite,
         backup_copy=backup_copy,
+        force=force,
+        save_first=save_first,
         timeout=timeout,
     )
 

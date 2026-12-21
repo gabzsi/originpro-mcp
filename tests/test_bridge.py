@@ -1212,6 +1212,84 @@ class TestBridgeValidationAndOperations(unittest.TestCase):
         self.assertEqual(res["headless_pids"], [7777])
         self.assertIn("7777", res["error"])
 
+    def test_manage_project_new_unsaved_guard_force_and_save_first(self) -> None:
+        mock_op = _make_mock_op()
+        mock_wks = MagicMock()
+        mock_wks.rows = 10
+        mock_wb = MagicMock()
+        mock_wb.__iter__.return_value = iter([mock_wks])
+        mock_gp = MagicMock()
+
+        state = {"pages_g": [mock_gp], "pages_w": [mock_wb], "modified": True}
+
+        class _FakePO:
+            def __bool__(self) -> bool:
+                return True
+
+            def GetIsModified(self) -> bool:
+                return state["modified"]
+
+        mock_op.po = _FakePO()
+        mock_op.pages.side_effect = lambda t: (
+            state["pages_g"] if t == "g" else (state["pages_w"] if t == "w" else [])
+        )
+        mock_op.get_lt_str.side_effect = lambda s: "" if s in ("%X", "%G") else "val"
+
+        def _fake_new(asksave: bool = False) -> None:
+            self.assertFalse(asksave)
+            state["pages_g"] = []
+            state["pages_w"] = []
+            state["modified"] = False
+
+        mock_op.new.side_effect = _fake_new
+
+        with (
+            patch.object(bridge, "list_origin_processes", return_value=[{"pid": 555}]),
+            patch.object(bridge, "get_origin_dialogs", return_value=[]),
+            patch.object(bridge, "_op", mock_op),
+            patch.object(bridge, "pythoncom", None),
+        ):
+            # 1. Refuses unsaved non-empty project by default
+            refused = bridge.manage_project(action="new")
+            self.assertFalse(refused["ok"])
+            self.assertTrue(refused["refused"])
+            self.assertTrue(refused["unsaved_changes"])
+            mock_op.new.assert_not_called()
+
+            # 2. save_first=True without path on untitled project refuses safely
+            untitled_refused = bridge.manage_project(action="new", save_first=True)
+            self.assertFalse(untitled_refused["ok"])
+            self.assertTrue(untitled_refused["refused"])
+            mock_op.new.assert_not_called()
+
+            # 3. save_first=True with path saves non-empty file and then resets
+            with tempfile.TemporaryDirectory() as tmp:
+                dest = Path(tmp) / "before_reset.opju"
+                mock_op.save.side_effect = lambda p: (Path(p).write_bytes(b"OPJU"), True)[1]
+                mock_op.lt_float.side_effect = lambda _n: 0.0
+                saved_res = bridge.manage_project(
+                    action="new", save_first=True, path=str(dest)
+                )
+                self.assertTrue(saved_res["ok"])
+                self.assertTrue(saved_res["saved_before_reset"])
+                self.assertTrue(saved_res["verified"])
+                self.assertEqual(saved_res["page_counts"]["graphs"], 0)
+                self.assertTrue(dest.is_file())
+
+            # 4. force=True discards unsaved non-empty project
+            state["pages_g"] = [mock_gp]
+            state["pages_w"] = [mock_wb]
+            state["modified"] = True
+            forced = bridge.manage_project(action="new", force=True)
+            self.assertTrue(forced["ok"])
+            self.assertFalse(forced["saved_before_reset"])
+            self.assertTrue(forced["verified"])
+
+            # 5. Clean empty project resets without needing force=True
+            empty_res = bridge.manage_project(action="new")
+            self.assertTrue(empty_res["ok"])
+            self.assertTrue(empty_res["verified"])
+
 
 if __name__ == "__main__":
     unittest.main()

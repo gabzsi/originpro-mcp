@@ -32,7 +32,7 @@ High-signal traps that frequently cause silent failures, mispositioned elements,
 ## 6. Sticky `expGraph` Per-Graph Export Settings (Origin 2021+)
 
 - OriginPro 2021+ persists the last `expGraph` dialog/script settings **per graph window**. Omitting a parameter (DPI, width, margin, Speed Mode, anti-aliasing, overwrite mode) silently reuses stale settings from a previous export.
-- Always pass explicit `type:=`, `overwrite:=replace`, `path:=`, `filename:=`, `tr1.unit:=2`, `tr1.width:=`, `tr2.<fmt>.dots:=`, `tr.Margin:=tight`, `tr.SpeedMode:=`, and `tr.AntiAlias:=` on every `expGraph` call. `capture_graph` does this automatically.
+- Always pass explicit `type:=`, `overwrite:=replace`, `path:=`, `filename:=`, `tr1.unit:=2`, `tr1.width:=`, `tr2.<fmt>.dots:=`, `tr.Margin:=tight`, and `tr.SpeedMode:=` on every `expGraph` call. Only pass `tr.OpenGLGraph.AntiAlias:=<0|1|2>` on 3D OpenGL graphs (`layer.is3DGL == 1`); never pass `tr.AntiAlias`. `capture_graph` does this automatically.
 
 ## 7. Master Page Elements Break PowerPoint OLE Embedding
 
@@ -42,8 +42,8 @@ High-signal traps that frequently cause silent failures, mispositioned elements,
 ## 8. Speed Mode Export Flags (Preview vs. Publication)
 
 - Large dense datasets slow down graph export dramatically when Speed Mode is off.
-- Use **Speed Mode on** (`tr.SpeedMode:=1`, ~120 DPI, ~1000 px, fast 3D anti-aliasing `tr.AntiAlias:=1`) for fast visual self-correction previews.
-- Always turn **Speed Mode off** (`tr.SpeedMode:=0`, 300–600 DPI, `tr.AntiAlias:=2`) for publication exports so no points are decimated.
+- Use **Speed Mode on** (`tr.SpeedMode:=1`, ~120 DPI, ~1000 px, and `tr.OpenGLGraph.AntiAlias:=2` on 3D OpenGL graphs only) for fast visual self-correction previews.
+- Always turn **Speed Mode off** (`tr.SpeedMode:=0`, 300–600 DPI, and `tr.OpenGLGraph.AntiAlias:=1` on 3D OpenGL graphs only) for publication exports so no points are decimated.
 
 ## 9. Report-Free `NLFit.result()` vs. Heavy Report Sheets
 
@@ -60,3 +60,10 @@ High-signal traps that frequently cause silent failures, mispositioned elements,
 - OriginExt / COM proxies are apartment-threaded (STA) and bound to the thread that called `pythoncom.CoInitialize()`.
 - Route **every** `originpro` and COM call through one dedicated persistent STA worker thread (reusing the warm handle instead of re-attaching per call), serialize calls strictly, and call `op.detach()` cleanly on idle timeout or shutdown.
 - Never replay a timed-out mutating command automatically after dispatch—inspect lock-free state with `origin_status(probe_com=False, include_uia=True)` first.
+
+## 12. `expGraph` `tr.AntiAlias` vs. `tr.OpenGLGraph.AntiAlias` (3D OpenGL Only)
+
+- Passing `tr.AntiAlias:=...` to `expGraph` triggers an auto-dismissing pink error toast in OriginPro 2025:
+  `expGraph:X-Function failed to execute! Failed to resolve tree node, VarName = tr, VarValue = <unassigned>, fail to get node from path: AntiAlias`.
+- The valid tree path is `tr.OpenGLGraph.AntiAlias:=<0|1|2>` (`0` = none, `1` = multi-sample anti-aliasing, `2` = fast approximate anti-aliasing).
+- `tr.OpenGLGraph.AntiAlias` is **only** valid for 3D OpenGL graphs (`layer.is3DGL == 1`). Omit it completely on standard 2D graphs.

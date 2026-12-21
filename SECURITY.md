@@ -33,7 +33,7 @@ Unrecognized non-empty `ORIGIN_TOOL_PROFILE` values fail closed to `read-only`. 
 - **`ORIGIN_ALLOWED_DIRS`**: `os.pathsep`-delimited (`;` on Windows) directory allowlist enforced across all user file-path tools (`.opju`/`.opj`, data imports, `.otp`/`.otpu` templates, `capture_graph` `save_path`, and `.pptx` exports). Paths are canonicalized with `Path.resolve()` to block `..` traversal and symlink/junction escapes. Bundled docs (`knowledge/`) and `ORIGIN_SESSION_DIR` remain accessible. A startup warning is emitted to `stderr` when unset.
 - **`ORIGIN_STRICT_PREFLIGHT`**: Controls the best-effort static LabTalk/X-Function seatbelt (`1`/`strict` default blocks; `warn` allows with a warning; `0`/`off` disables). Checks for destructive window/project commands (`win -c`, `doc -d`/`-n`/`-s`/`-o`/`-p`), `run.section` / external scripts, embedded Python, OS/shell commands, and destructive file operations.
 - **`ORIGIN_MAX_ROWS` / `ORIGIN_MAX_CELLS`**: Configurable row and total-cell egress caps enforced on `inspect_worksheet(..., include_data=True)` (default `10000`, maximum `10000`).
-- **Path & secret redaction**: Local user profile paths (`C:\Users\<name>\...`, `/home/<name>/...`, `/Users/<name>/...`), Bearer tokens, and common `API_KEY=`/`TOKEN=`/`SECRET=`/`PASSWORD=` patterns are redacted from session logs, summaries, house-style profiles, and error payloads.
+- **Path & secret redaction**: Local user profile paths (`C:\Users\<redacted>\...`, `/home/<redacted>/...`, `/Users/<redacted>/...`), UNC network paths (`\\<redacted>\...`), Bearer tokens, and common `API_KEY=`/`TOKEN=`/`SECRET=`/`PASSWORD=` patterns are redacted from session logs, summaries, house-style profiles, and error payloads.
 
 ## Pre-Flight Seatbelt Limitations
 
@@ -42,6 +42,7 @@ The static regex checks in `originpro_mcp/safety.py` are a **best-effort seatbel
 ## File Overwrites & PowerPoint / OLE Export
 
 - `manage_project(action="save", path=...)` refuses to overwrite an existing `.opju` / `.opj` file on Save As unless `overwrite=True` or `backup_copy=True` is explicitly passed.
+- `manage_project(action="new")` refuses to discard unsaved non-empty project content unless `force=True` or `save_first=True` is explicitly passed.
 - `capture_graph(..., save_path=...)` refuses interactive overwrite prompts (`ask`); it enforces explicit non-interactive `overwrite_policy` (`skip`, `rename`, or `replace`).
 - `export_to_powerpoint` refuses to silently overwrite an existing `.pptx` / `.ppt` file when `append=False`, `update_existing=False`, and `save=True` unless `overwrite=True` or `backup_copy=True` is passed.
 - `export_to_powerpoint(mode="clipboard")` overwrites the current Windows clipboard content with the copied OLE graph object.

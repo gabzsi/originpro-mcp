@@ -89,9 +89,20 @@ _DANGEROUS_XFUNCTIONS = frozenset(
     }
 )
 
-# Redact Windows C:\Users\<name>\... and POSIX /home/<name>/... or /Users/<name>/...
+# Redact Windows C:\Users\<name>\..., mixed separators, POSIX /home/<name>/... or /Users/<name>/..., and UNC paths
 _WIN_USER_PATH_RE = re.compile(r"([A-Za-z]:\\+Users\\+)([^\\/\s\"'<>|;,]+)", re.IGNORECASE)
 _WIN_USER_FWD_RE = re.compile(r"([A-Za-z]:/+Users/+)([^\\/\s\"'<>|;,]+)", re.IGNORECASE)
+_WIN_USER_MIXED_RE = re.compile(r"([A-Za-z]:[\\/]+Users[\\/]+)([^\\/\s\"'<>|;,]+)", re.IGNORECASE)
+_EXT_UNC_PATH_RE = re.compile(
+    r"(\\\\\?\\UNC\\)([^\\/\s\"'<>|;,]+\\[^\\/\s\"'<>|;,]+)",
+    re.IGNORECASE,
+)
+_UNC_ESCAPED_PATH_RE = re.compile(
+    r"(^|[\s\"'(=,;\[{])(\\\\\\\\)(?!\?\\\\|\.?\\\\|<redacted>)([A-Za-z0-9._-]+\\\\[^\\/\s\"'<>|;,]+)"
+)
+_UNC_PATH_RE = re.compile(
+    r"(^|[\s\"'(=,;\[{])(\\\\)(?!\?\\|\.\\|<redacted>)([A-Za-z0-9._-]+\\[^\\/\s\"'<>|;,]+)"
+)
 _POSIX_HOME_RE = re.compile(r"(/(?:home|Users)/)([^/\s\"'<>|;,]+)")
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
 _ENV_SECRET_RE = re.compile(
@@ -235,9 +246,13 @@ def validate_path_in_allowed_dirs(
 
 
 def redact_paths(text: str) -> str:
-    """Redact local user profile directories and bearer tokens from logs or error messages."""
+    """Redact local user profile directories, UNC network paths, and secrets from logs or errors."""
     redacted = _WIN_USER_PATH_RE.sub(r"\1<redacted>", text)
     redacted = _WIN_USER_FWD_RE.sub(r"\1<redacted>", redacted)
+    redacted = _WIN_USER_MIXED_RE.sub(r"\1<redacted>", redacted)
+    redacted = _EXT_UNC_PATH_RE.sub(r"\1<redacted>", redacted)
+    redacted = _UNC_ESCAPED_PATH_RE.sub(r"\1\2<redacted>", redacted)
+    redacted = _UNC_PATH_RE.sub(r"\1\2<redacted>", redacted)
     redacted = _POSIX_HOME_RE.sub(r"\1<redacted>", redacted)
     redacted = _BEARER_RE.sub(r"\1<redacted>", redacted)
     redacted = _ENV_SECRET_RE.sub(r"\1<redacted>", redacted)

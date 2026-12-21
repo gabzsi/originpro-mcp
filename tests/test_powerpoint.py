@@ -380,6 +380,55 @@ class TestPowerPointExport(unittest.TestCase):
             pres3.Close.assert_not_called()
             ppt3.Quit.assert_not_called()
 
+    def test_fallback_png_antialias_3d_only_and_close_before_quit(self) -> None:
+        fake_op = MagicMock()
+        fake_op.lt_exec.return_value = True
+        fake_op.lt_float.side_effect = lambda name: 1.0 if name == "__mcp_sentinel" else 0.0
+        gp_2d = MagicMock()
+        gp_2d.name = "Graph2D"
+        gp_2d.__iter__.return_value = iter([MagicMock(get_int=lambda k: 0)])
+        gp_2d.save_fig.side_effect = lambda p, **_kw: (Path(p).write_bytes(b"\x89PNG\r\n\x1a\n2D"), p)[1]
+
+        gp_3d = MagicMock()
+        gp_3d.name = "Graph3D"
+        gp_3d.__iter__.return_value = iter([MagicMock(get_int=lambda k: 1 if k == "is3DGL" else 0)])
+        gp_3d.save_fig.side_effect = lambda p, **_kw: (Path(p).write_bytes(b"\x89PNG\r\n\x1a\n3D"), p)[1]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            powerpoint._export_graph_fallback_png(fake_op, gp_2d, Path(tmp), 300)
+            cmd_2d = str(fake_op.lt_exec.call_args.args[0])
+            self.assertNotIn("tr.AntiAlias", cmd_2d)
+            self.assertNotIn("tr.OpenGLGraph.AntiAlias", cmd_2d)
+
+            fake_op.lt_exec.reset_mock()
+            powerpoint._export_graph_fallback_png(fake_op, gp_3d, Path(tmp), 300)
+            cmd_3d = str(fake_op.lt_exec.call_args.args[0])
+            self.assertNotIn("tr.AntiAlias", cmd_3d)
+            self.assertIn("tr.OpenGLGraph.AntiAlias:=1", cmd_3d)
+
+            # Verify pres.Close() executes strictly before ppt.Quit()
+            call_order: list[str] = []
+            gp = _FakeGraph("Graph1", "Order Test")
+            gp.get_int = lambda _k: 0  # type: ignore[attr-defined]
+            gp.get_str = lambda _k: ""  # type: ignore[attr-defined]
+            fake_op.find_graph.return_value = gp
+            pres = _FakePresentation()
+            pres.Close = lambda: call_order.append("close")  # type: ignore[attr-defined]
+            ppt = MagicMock()
+            ppt.Presentations.Add.return_value = pres
+            ppt.Quit.side_effect = lambda: call_order.append("quit")
+            with (
+                patch.object(bridge, "get_origin_dialogs", return_value=[]),
+                patch.object(bridge, "_attach_existing_origin", return_value=fake_op),
+                patch.object(powerpoint, "_list_powerpoint_pids", return_value=[]),
+                patch.object(powerpoint, "_dispatch_powerpoint", return_value=ppt),
+            ):
+                res = powerpoint.send_graphs_to_powerpoint(
+                    graphs=["Graph1"], ppt_path=str(Path(tmp) / "order.pptx")
+                )
+            self.assertTrue(res["ok"])
+            self.assertEqual(call_order, ["close", "quit"])
+
 
 if __name__ == "__main__":
     unittest.main()

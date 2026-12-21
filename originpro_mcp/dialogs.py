@@ -8,27 +8,46 @@ from __future__ import annotations
 
 import ctypes
 import json
+import re
 import subprocess
 import sys
+import time
 from ctypes import byref, create_unicode_buffer, wintypes
 from typing import Any
 
 from .config import ORIGIN_EXECUTABLE_NAMES
+from .safety import redact_paths
 
 # WINFUNCTYPE only exists on Windows; keep module attribute so tests can patch it safely.
 WINFUNCTYPE = getattr(ctypes, "WINFUNCTYPE", None)
 
 _WM_CLOSE = 0x0010
+_WM_GETTEXT = 0x000D
+_WM_GETTEXTLENGTH = 0x000E
+_SMTO_ABORTIFHUNG = 0x0002
 _SW_SHOWNOACTIVATE = 4
 _GW_OWNER = 4
 _GWL_EXSTYLE = -20
 _WS_EX_DLGMODALFRAME = 0x00000001
+_WS_EX_TOPMOST = 0x00000008
+_WS_EX_TOOLWINDOW = 0x00000080
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _STILL_ACTIVE = 259
 _TH32CS_SNAPPROCESS = 0x00000002
 _MAX_PATH = 260
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 _UI_AUTOMATION_TIMEOUT_SECONDS = 4
+_IGNORED_TOAST_TITLES = frozenset({"Messages Log", "Script Window", "Command Window"})
+_ORIGIN_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bError\s*:", re.IGNORECASE),
+    re.compile(r"X-Function\s+failed\s+to\s+execute", re.IGNORECASE),
+    re.compile(r"Failed\s+to\s+resolve\s+tree\s+node", re.IGNORECASE),
+    re.compile(r"#\s*Command\s+Error", re.IGNORECASE),
+    re.compile(r"fail\s+to\s+get\s+node", re.IGNORECASE),
+    re.compile(r"Syntax\s+error", re.IGNORECASE),
+    re.compile(r"General\s+Operation\s+Failure", re.IGNORECASE),
+)
+_MAX_TOAST_CHILDREN_PER_WINDOW = 120
 
 
 class _PROCESSENTRY32W(ctypes.Structure):
@@ -437,3 +456,271 @@ def show_window_no_activate(hwnd: int) -> bool:
     if dll is None or hwnd <= 0:
         return False
     return bool(dll.user32.ShowWindow(hwnd, _SW_SHOWNOACTIVATE))
+
+
+def extract_origin_error_lines(text: str) -> list[str]:
+    """Extract, redact, and deduplicate OriginPro error lines matching known patterns."""
+    if not text:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if not any(pat.search(line) for pat in _ORIGIN_ERROR_PATTERNS):
+            continue
+        redacted = redact_paths(line)
+        key = " ".join(redacted.lower().split())
+        if key not in seen:
+            seen.add(key)
+            out.append(redacted)
+    return out
+
+
+def _read_hwnd_text_fast(
+    dll: Any,
+    hwnd: int,
+    *,
+    timeout_ms: int = 10,
+    max_chars: int = 4096,
+) -> str:
+    """Read window text quickly via GetWindowTextW with non-blocking SendMessageTimeoutW fallback."""
+    if hwnd <= 0 or max_chars <= 0:
+        return ""
+    try:
+        tlen = int(dll.user32.GetWindowTextLengthW(hwnd))
+        if tlen > 0:
+            take = min(tlen + 1, max_chars)
+            buf = create_unicode_buffer(take)
+            dll.user32.GetWindowTextW(hwnd, buf, take)
+            if buf.value:
+                return str(buf.value)
+    except Exception:
+        pass
+    try:
+        buf = create_unicode_buffer(max_chars)
+        result = ctypes.c_size_t(0)
+        ok = dll.user32.SendMessageTimeoutW(
+            hwnd,
+            _WM_GETTEXT,
+            max_chars,
+            buf,
+            _SMTO_ABORTIFHUNG,
+            max(1, int(timeout_ms)),
+            byref(result),
+        )
+        if ok and buf.value:
+            return str(buf.value)
+    except Exception:
+        pass
+    return ""
+
+
+def _resolve_pid_image(pid_val: int, pid_cache: dict[int, str]) -> str:
+    if pid_val not in pid_cache:
+        pid_cache[pid_val] = _process_image_name(pid_val)
+    return pid_cache[pid_val]
+
+
+def scan_origin_toasts(
+    pids: list[int] | None = None,
+    max_ms: float = 50.0,
+) -> list[dict[str, Any]]:
+    """Fast (<50 ms) non-modal Win32 scan of OriginPro popups/notifications for error text.
+
+    Guards lazily on Windows so Linux/headless runs cleanly no-op.
+    """
+    dll = _windll()
+    if dll is None or WINFUNCTYPE is None:
+        return []
+
+    target_pids = frozenset(int(p) for p in pids if isinstance(p, int) and p > 0) if pids else None
+    deadline = time.monotonic() + max(0.005, float(max_ms) / 1000.0)
+    pid_cache: dict[int, str] = {}
+    findings: list[dict[str, Any]] = []
+    seen_errors: set[str] = set()
+    callback_type = WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _record_if_error(hwnd: int, pid_val: int, cls_name: str, text: str) -> None:
+        matched = extract_origin_error_lines(text)
+        if not matched:
+            return
+        fresh = [m for m in matched if " ".join(m.lower().split()) not in seen_errors]
+        if not fresh:
+            return
+        for item in fresh:
+            seen_errors.add(" ".join(item.lower().split()))
+        findings.append(
+            {
+                "hwnd": int(hwnd),
+                "pid": pid_val,
+                "class_name": cls_name,
+                "text": redact_paths(text.strip())[:800],
+                "errors": fresh,
+            }
+        )
+
+    def _enum_top_cb(hwnd: int, _lparam: int) -> bool:
+        if time.monotonic() >= deadline:
+            return False
+        if not dll.user32.IsWindowVisible(hwnd):
+            return True
+        pid = wintypes.DWORD(0)
+        dll.user32.GetWindowThreadProcessId(hwnd, byref(pid))
+        pid_val = int(pid.value)
+        if target_pids is not None and pid_val not in target_pids:
+            return True
+        image = _resolve_pid_image(pid_val, pid_cache)
+        if image not in ORIGIN_EXECUTABLE_NAMES:
+            return True
+
+        cls_buf = create_unicode_buffer(256)
+        dll.user32.GetClassNameW(hwnd, cls_buf, 256)
+        cls_name = cls_buf.value
+        owner = dll.user32.GetWindow(hwnd, _GW_OWNER)
+        ex_style = dll.user32.GetWindowLongW(hwnd, _GWL_EXSTYLE)
+        is_popup_hint = bool(owner) or bool(ex_style & (_WS_EX_TOOLWINDOW | _WS_EX_TOPMOST))
+        if cls_name in _HELPER_WINDOW_CLASSES and not is_popup_hint:
+            return True
+
+        top_text = _read_hwnd_text_fast(dll, hwnd, timeout_ms=8, max_chars=2048)
+        if top_text.strip() in _IGNORED_TOAST_TITLES:
+            return True
+        _record_if_error(hwnd, pid_val, cls_name, top_text)
+
+        child_count = 0
+
+        def _enum_child_cb(child_hwnd: int, _cp: int) -> bool:
+            nonlocal child_count
+            if time.monotonic() >= deadline or child_count >= _MAX_TOAST_CHILDREN_PER_WINDOW:
+                return False
+            child_count += 1
+            if not dll.user32.IsWindowVisible(child_hwnd):
+                return True
+            child_cls_buf = create_unicode_buffer(256)
+            dll.user32.GetClassNameW(child_hwnd, child_cls_buf, 256)
+            child_cls = child_cls_buf.value
+            child_text = _read_hwnd_text_fast(dll, child_hwnd, timeout_ms=6, max_chars=4096)
+            if child_text.strip() in _IGNORED_TOAST_TITLES:
+                return True
+            _record_if_error(child_hwnd, pid_val, child_cls, child_text)
+            return True
+
+        try:
+            dll.user32.EnumChildWindows(hwnd, callback_type(_enum_child_cb), 0)
+        except Exception:
+            pass
+        return True
+
+    try:
+        dll.user32.EnumWindows(callback_type(_enum_top_cb), 0)
+    except Exception:
+        pass
+    return findings
+
+
+def read_origin_messages_log_text(
+    pids: list[int] | None = None,
+    max_ms: float = 35.0,
+) -> str:
+    """Read text from an open OriginPro Messages Log window without COM or subprocesses."""
+    dll = _windll()
+    if dll is None or WINFUNCTYPE is None:
+        return ""
+
+    target_pids = frozenset(int(p) for p in pids if isinstance(p, int) and p > 0) if pids else None
+    deadline = time.monotonic() + max(0.005, float(max_ms) / 1000.0)
+    pid_cache: dict[int, str] = {}
+    captured: list[str] = []
+    callback_type = WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _read_log_container(container_hwnd: int) -> None:
+        best_parts: list[str] = []
+
+        def _enum_log_child_cb(child_hwnd: int, _cp: int) -> bool:
+            if time.monotonic() >= deadline:
+                return False
+            c_cls_buf = create_unicode_buffer(256)
+            dll.user32.GetClassNameW(child_hwnd, c_cls_buf, 256)
+            c_cls = c_cls_buf.value.lower()
+            if "edit" in c_cls or "richedit" in c_cls or "static" in c_cls:
+                txt = _read_hwnd_text_fast(dll, child_hwnd, timeout_ms=10, max_chars=32768)
+                if txt and txt.strip() != "Messages Log":
+                    best_parts.append(txt)
+            return True
+
+        try:
+            dll.user32.EnumChildWindows(container_hwnd, callback_type(_enum_log_child_cb), 0)
+        except Exception:
+            pass
+        if best_parts:
+            captured.append("\n".join(best_parts))
+
+    def _enum_top_cb(hwnd: int, _lparam: int) -> bool:
+        if time.monotonic() >= deadline or captured:
+            return False
+        pid = wintypes.DWORD(0)
+        dll.user32.GetWindowThreadProcessId(hwnd, byref(pid))
+        pid_val = int(pid.value)
+        if target_pids is not None and pid_val not in target_pids:
+            return True
+        if _resolve_pid_image(pid_val, pid_cache) not in ORIGIN_EXECUTABLE_NAMES:
+            return True
+
+        top_title = _read_hwnd_text_fast(dll, hwnd, timeout_ms=6, max_chars=256).strip()
+        if top_title == "Messages Log":
+            _read_log_container(hwnd)
+            return False
+
+        def _find_child_cb(child_hwnd: int, _cp: int) -> bool:
+            if time.monotonic() >= deadline or captured:
+                return False
+            ct = _read_hwnd_text_fast(dll, child_hwnd, timeout_ms=5, max_chars=256).strip()
+            if ct == "Messages Log":
+                _read_log_container(child_hwnd)
+                return False
+            return True
+
+        try:
+            dll.user32.EnumChildWindows(hwnd, callback_type(_find_child_cb), 0)
+        except Exception:
+            pass
+        return not captured
+
+    try:
+        dll.user32.EnumWindows(callback_type(_enum_top_cb), 0)
+    except Exception:
+        pass
+    return captured[0] if captured else ""
+
+
+def diff_messages_log(before: str, after: str) -> str:
+    """Return newly emitted text appended to the Messages Log (handles rolling buffers)."""
+    if not after or after == before:
+        return ""
+    if not before:
+        return after
+    if after.startswith(before):
+        return after[len(before) :]
+
+    before_lines = before.splitlines()
+    after_lines = after.splitlines()
+    if not before_lines:
+        return after
+
+    # Longest suffix of before_lines matching a prefix of after_lines (rolling buffer shift)
+    max_overlap = min(len(before_lines), len(after_lines))
+    for k in range(max_overlap, 0, -1):
+        if before_lines[-k:] == after_lines[:k]:
+            return "\n".join(after_lines[k:])
+
+    # Fallback: find the last occurrence of before's final non-empty line in after_lines
+    last_before = next((ln for ln in reversed(before_lines) if ln.strip()), "")
+    if last_before:
+        for idx in range(len(after_lines) - 1, -1, -1):
+            if after_lines[idx] == last_before:
+                return "\n".join(after_lines[idx + 1 :])
+
+    # Disjoint rolling buffer: return after in full
+    return after

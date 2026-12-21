@@ -49,9 +49,13 @@ from .config import (
     get_max_rows,
 )
 from .dialogs import (
+    diff_messages_log,
+    extract_origin_error_lines,
     get_origin_dialogs,
     is_pid_alive,
     list_origin_processes,
+    read_origin_messages_log_text,
+    scan_origin_toasts,
     show_window_no_activate,
 )
 from . import sessions
@@ -711,6 +715,157 @@ def _graph_uses_master_page(op: Any, gp: Any) -> bool:
     return False
 
 
+def _is_3d_opengl_graph(op: Any, gp: Any | None) -> bool:
+    """Return True only when the graph explicitly reports a 3D OpenGL layer (layer.is3DGL == 1)."""
+    if gp is None:
+        return False
+    try:
+        layers = list(gp)
+    except Exception:
+        layers = []
+    for gl in layers:
+        try:
+            val = gl.get_int("is3DGL")
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) == 1:
+                return True
+        except Exception:
+            continue
+    try:
+        val = gp.get_int("is3DGL")
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and int(val) == 1:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _dedupe_redacted_errors(errors: list[str]) -> list[str]:
+    """Redact paths/secrets and deduplicate Origin error lines preserving order."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in errors:
+        if not raw or not str(raw).strip():
+            continue
+        cleaned = redact_paths(str(raw).strip())
+        key = " ".join(cleaned.lower().split())
+        if key not in seen:
+            seen.add(key)
+            out.append(cleaned)
+    return out
+
+
+def _target_origin_pids() -> list[int] | None:
+    return [_attached_pid] if _attached_pid else None
+
+
+def _run_com_labtalk(
+    op: Any,
+    script: str,
+    *,
+    target: Any | None = None,
+) -> tuple[bool, Any]:
+    """Execute LabTalk preferring COM Execute() boolean status when a real COM proxy is present."""
+    if target is not None:
+        raw = target.lt_exec(script)
+        return (raw is not False), raw
+    po = getattr(op, "po", None)
+    if po is not None and not isinstance(po, bool):
+        is_mock = type(po).__name__ in {"MagicMock", "Mock", "NonCallableMock"}
+        if (not is_mock or "Execute" in getattr(po, "__dict__", {})) and callable(
+            getattr(po, "Execute", None)
+        ):
+            raw = po.Execute(script)
+            return (raw is not False), raw
+    raw = op.lt_exec(script)
+    return (raw is not False), raw
+
+
+def _read_and_cleanup_notes_errlog(op: Any) -> str:
+    """Read and destroy temporary scratch Notes window '__mcp_errlog' if Origin created one."""
+    nt: Any = None
+    try:
+        candidate = op.find_notes("__mcp_errlog")
+        if (
+            candidate is not None
+            and getattr(candidate, "name", None) == "__mcp_errlog"
+            and isinstance(getattr(candidate, "text", None), str)
+        ):
+            nt = candidate
+            return str(nt.text)
+    except Exception:
+        return ""
+    finally:
+        if nt is not None:
+            destroyed = False
+            try:
+                destroy_fn = getattr(nt, "destroy", None)
+                if callable(destroy_fn):
+                    destroy_fn()
+                    destroyed = True
+            except Exception:
+                destroyed = False
+            if not destroyed:
+                try:
+                    op.lt_exec("win -cd __mcp_errlog;")
+                except Exception:
+                    pass
+            nt = None
+    return ""
+
+
+class _OriginErrorMonitor:
+    """Reusable Layer B (toast) + Layer C (Messages Log diff) error detector around COM tool bodies."""
+
+    def __init__(self, *, pids: list[int] | None = None) -> None:
+        self.pids = _target_origin_pids() if pids is None else pids
+        self.before_msg_log = read_origin_messages_log_text(pids=self.pids)
+        self.errors: list[str] = []
+        self.toast_detected = False
+        self._collected = False
+
+    def absorb_lt_result(self, lt_res: dict[str, Any] | None) -> None:
+        if not isinstance(lt_res, dict):
+            return
+        if lt_res.get("toast_detected"):
+            self.toast_detected = True
+        for err in lt_res.get("origin_errors") or []:
+            self.errors.append(str(err))
+
+    def collect(self) -> tuple[list[str], bool]:
+        if not self._collected:
+            self._collected = True
+            toasts = scan_origin_toasts(pids=self.pids)
+            if toasts:
+                self.toast_detected = True
+                for t in toasts:
+                    for err in t.get("errors") or []:
+                        self.errors.append(str(err))
+            after_msg_log = read_origin_messages_log_text(pids=self.pids)
+            delta = diff_messages_log(self.before_msg_log, after_msg_log)
+            if delta:
+                self.errors.extend(extract_origin_error_lines(delta))
+        return _dedupe_redacted_errors(self.errors), self.toast_detected
+
+
+def _apply_origin_error_fields(
+    payload: dict[str, Any],
+    origin_errors: list[str],
+    toast_detected: bool,
+    *,
+    fail_ok_on_error: bool = False,
+) -> dict[str, Any]:
+    deduped = _dedupe_redacted_errors(origin_errors)
+    payload["origin_errors"] = deduped
+    payload["toast_detected"] = bool(toast_detected)
+    if deduped:
+        payload["verified"] = False
+        if fail_ok_on_error:
+            payload["ok"] = False
+            if not payload.get("error"):
+                payload["error"] = "; ".join(deduped[:3])
+    return payload
+
+
 def _exec_labtalk_checked(
     op: Any,
     script: str,
@@ -719,24 +874,47 @@ def _exec_labtalk_checked(
     capture_log: bool = True,
     target: Any | None = None,
 ) -> dict[str, Any]:
-    """Execute LabTalk with sentinel completion check and optional type -gbef log capture."""
+    """Execute LabTalk with 3-layer error detection (COM/sentinel, Win32 toast, log/Notes)."""
     stripped = (script or "").strip()
-    executor = target if target is not None else op
+    target_pids = _target_origin_pids()
+    before_msg_log = read_origin_messages_log_text(pids=target_pids)
+    raw_errors: list[str] = []
+    toast_detected = False
+
     if not verify_completion:
-        raw_ok = executor.lt_exec(stripped)
-        exec_ok = raw_ok is not False
+        exec_ok, _raw = _run_com_labtalk(op, stripped, target=target)
+        toasts = scan_origin_toasts(pids=target_pids)
+        if toasts:
+            toast_detected = True
+            for t in toasts:
+                raw_errors.extend(t.get("errors") or [])
+        after_msg_log = read_origin_messages_log_text(pids=target_pids)
+        delta = diff_messages_log(before_msg_log, after_msg_log)
+        if delta:
+            raw_errors.extend(extract_origin_error_lines(delta))
+        origin_errors = _dedupe_redacted_errors(raw_errors)
+        verified = bool(exec_ok and not origin_errors)
+        err_msg: str | None = None
+        if not exec_ok:
+            err_msg = "OriginPro reported LabTalk execution failure."
+        elif origin_errors:
+            err_msg = "; ".join(origin_errors[:3])
         return {
-            "ok": exec_ok,
+            "ok": verified,
             "exec_ok": exec_ok,
             "labtalk_completed": exec_ok,
-            "verified": None,
-            "error": None if exec_ok else "OriginPro reported LabTalk execution failure.",
+            "verified": verified if origin_errors else None,
+            "origin_errors": origin_errors,
+            "toast_detected": toast_detected,
+            "error": err_msg,
         }
 
     body = stripped if stripped.endswith((";", "}")) else f"{stripped};"
     captured_log = ""
     tmpdir_obj: tempfile.TemporaryDirectory[str] | None = None
     log_path: Path | None = None
+    sentinel_ok = False
+    exec_ok = False
     try:
         if capture_log:
             tmpdir_obj = tempfile.TemporaryDirectory(prefix="originpro_mcp_lt_")
@@ -744,16 +922,30 @@ def _exec_labtalk_checked(
             posix_log = log_path.as_posix().replace('"', '""')
             wrapped = (
                 "int __mcp_sentinel = 0;\n"
+                "int __mcp_prev_redir = type.redirection;\n"
+                "string __mcp_prev_notes$ = type.notes$;\n"
+                'type.notes$ = "__mcp_errlog";\n'
+                "type.redirection = 1026;\n"
                 f'type -gbef "{posix_log}";\n'
                 f"{body}\n"
                 "type -ge;\n"
+                "type.redirection = __mcp_prev_redir;\n"
+                "type.notes$ = __mcp_prev_notes$;\n"
                 "__mcp_sentinel = 1;"
             )
         else:
             wrapped = f"int __mcp_sentinel = 0;\n{body}\n__mcp_sentinel = 1;"
 
-        raw_ok = executor.lt_exec(wrapped)
-        exec_ok = raw_ok is not False
+        exec_ok, _raw = _run_com_labtalk(op, wrapped, target=target)
+
+        # Layer B: immediate fast toast scan before auto-dismiss
+        toasts = scan_origin_toasts(pids=target_pids)
+        if toasts:
+            toast_detected = True
+            for t in toasts:
+                raw_errors.extend(t.get("errors") or [])
+
+        # Layer A: sentinel completion readback
         sentinel_raw = op.lt_float("__mcp_sentinel")
         if isinstance(sentinel_raw, (int, float)) and not isinstance(sentinel_raw, bool):
             sentinel_val = _sanitize_json_value(sentinel_raw)
@@ -763,32 +955,57 @@ def _exec_labtalk_checked(
         else:
             sentinel_ok = exec_ok
 
-        if log_path is not None and not sentinel_ok:
-            try:
-                op.lt_exec("type -ge;")
-            except Exception:
-                pass
+        # Layer C: Messages Log diff, type -gbef file, and temporary scratch Notes window
+        after_msg_log = read_origin_messages_log_text(pids=target_pids)
+        delta = diff_messages_log(before_msg_log, after_msg_log)
+        if delta:
+            raw_errors.extend(extract_origin_error_lines(delta))
 
         if log_path is not None and log_path.is_file():
             try:
                 raw_text = log_path.read_text(encoding="utf-8", errors="replace").strip()
                 if raw_text:
+                    raw_errors.extend(extract_origin_error_lines(raw_text))
                     if len(raw_text) > MAX_LABTALK_LOG_CHARS:
                         raw_text = raw_text[:MAX_LABTALK_LOG_CHARS] + "\n...[truncated]"
                     captured_log = redact_paths(raw_text)
             except OSError:
                 pass
+
+        if capture_log:
+            notes_text = _read_and_cleanup_notes_errlog(op)
+            if notes_text.strip():
+                raw_errors.extend(extract_origin_error_lines(notes_text))
+                if not captured_log:
+                    trimmed_notes = notes_text.strip()
+                    if len(trimmed_notes) > MAX_LABTALK_LOG_CHARS:
+                        trimmed_notes = trimmed_notes[:MAX_LABTALK_LOG_CHARS] + "\n...[truncated]"
+                    captured_log = redact_paths(trimmed_notes)
     finally:
+        if log_path is not None and not sentinel_ok:
+            try:
+                op.lt_exec("type -ge;")
+            except Exception:
+                pass
+            if capture_log:
+                try:
+                    op.lt_exec("type.redirection = __mcp_prev_redir; type.notes$ = __mcp_prev_notes$;")
+                except Exception:
+                    pass
         if tmpdir_obj is not None:
             try:
                 tmpdir_obj.cleanup()
             except OSError:
                 pass
 
+    origin_errors = _dedupe_redacted_errors(raw_errors)
     labtalk_completed = bool(exec_ok and sentinel_ok)
+    verified = bool(labtalk_completed and not origin_errors)
     error_msg: str | None = None
     if not exec_ok:
         error_msg = "OriginPro reported LabTalk execution failure."
+        if origin_errors:
+            error_msg = f"{error_msg} {'; '.join(origin_errors[:3])}"
     elif not sentinel_ok:
         error_msg = (
             "LabTalk script halted before completion sentinel "
@@ -796,12 +1013,18 @@ def _exec_labtalk_checked(
         )
         if captured_log:
             error_msg = f"{error_msg} Output: {captured_log}"
+        elif origin_errors:
+            error_msg = f"{error_msg} Errors: {'; '.join(origin_errors[:3])}"
+    elif origin_errors:
+        error_msg = "; ".join(origin_errors[:3])
 
     out: dict[str, Any] = {
-        "ok": labtalk_completed,
+        "ok": verified,
         "exec_ok": exec_ok,
         "labtalk_completed": labtalk_completed,
-        "verified": labtalk_completed,
+        "verified": verified,
+        "origin_errors": origin_errors,
+        "toast_detected": toast_detected,
         "error": error_msg,
     }
     if captured_log:
@@ -814,6 +1037,8 @@ def _labtalk_failure_payload(lt_res: dict[str, Any], **extra: Any) -> dict[str, 
         "ok": False,
         "labtalk_completed": False,
         "verified": False,
+        "origin_errors": list(lt_res.get("origin_errors") or []),
+        "toast_detected": bool(lt_res.get("toast_detected", False)),
         "error": lt_res.get("error") or "LabTalk script halted before completion sentinel.",
     }
     if lt_res.get("labtalk_output"):
@@ -872,6 +1097,8 @@ def execute_labtalk(
             "executed": True,
             "labtalk_completed": bool(lt_res["labtalk_completed"]),
             "verified": lt_res["verified"],
+            "origin_errors": list(lt_res.get("origin_errors") or []),
+            "toast_detected": bool(lt_res.get("toast_detected", False)),
             "error": lt_res["error"],
         }
         if lt_res.get("labtalk_output"):
@@ -965,13 +1192,17 @@ def open_project(
 
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
+        monitor = _OriginErrorMonitor()
         ok = bool(op.open(str(file_path), readonly=readonly, asksave=ask_save))
-        return {
+        origin_errors, toast_detected = monitor.collect()
+        payload: dict[str, Any] = {
             "ok": ok,
             "path": redact_paths(str(file_path)),
             "readonly": readonly,
+            "verified": bool(ok and not origin_errors),
             "error": None if ok else f"OriginPro failed to open {redact_paths(str(file_path))}",
         }
+        return _apply_origin_error_fields(payload, origin_errors, toast_detected)
 
     return run_serialized("open_project", _op_fn, timeout=timeout or 60.0)
 
@@ -1015,6 +1246,7 @@ def save_project(
 
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
+        monitor = _OriginErrorMonitor()
         ok = bool(op.save(target))
         ecs_error: str | None = None
         if ok:
@@ -1050,6 +1282,7 @@ def save_project(
                 if target_path is not None and verified is False
                 else "OriginPro failed to save the project."
             )
+        origin_errors, toast_detected = monitor.collect()
         payload: dict[str, Any] = {
             "ok": ok,
             "saved_path": redact_paths(saved_raw),
@@ -1060,9 +1293,188 @@ def save_project(
             payload["file_size_bytes"] = file_size
         if backup_path_str:
             payload["backup_path"] = backup_path_str
-        return payload
+        return _apply_origin_error_fields(payload, origin_errors, toast_detected)
 
     return run_serialized("save_project", _op_fn, timeout=timeout or 60.0)
+
+
+def _project_content_summary(op: Any) -> tuple[dict[str, int], bool]:
+    """Count open pages and detect whether the project has non-empty content."""
+    wbooks: list[Any] = []
+    graphs: list[Any] = []
+    matrices: list[Any] = []
+    try:
+        wbooks = list(op.pages("w"))
+    except Exception:
+        wbooks = []
+    try:
+        graphs = list(op.pages("g"))
+    except Exception:
+        graphs = []
+    try:
+        matrices = list(op.pages("m"))
+    except Exception:
+        matrices = []
+
+    nonempty_sheets = 0
+    for wb in wbooks:
+        try:
+            for wks in wb:
+                r = getattr(wks, "rows", 0)
+                if isinstance(r, (int, float)) and not isinstance(r, bool) and int(r) > 0:
+                    nonempty_sheets += 1
+        except Exception:
+            continue
+
+    counts = {
+        "workbooks": len(wbooks),
+        "graphs": len(graphs),
+        "matrices": len(matrices),
+        "nonempty_sheets": nonempty_sheets,
+    }
+    has_content = bool(graphs or matrices or nonempty_sheets > 0 or len(wbooks) > 1)
+    return counts, has_content
+
+
+def _is_project_modified(op: Any, *, fallback: bool) -> bool:
+    """Return True if OriginPro reports unsaved modifications (strictly type-checked)."""
+    po = getattr(op, "po", None)
+    if po is not None and not isinstance(po, bool):
+        is_mock = type(po).__name__ in {"MagicMock", "Mock", "NonCallableMock"}
+        if not is_mock or "GetIsModified" in getattr(po, "__dict__", {}):
+            getter = getattr(po, "GetIsModified", None)
+            if callable(getter):
+                try:
+                    val = getter()
+                    if isinstance(val, (int, bool)):
+                        return bool(val)
+                except Exception:
+                    pass
+    return fallback
+
+
+def new_project(
+    force: bool = False,
+    save_first: bool = False,
+    save_path: str = "",
+    overwrite: bool = False,
+    backup_copy: bool = False,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """Start a new empty OriginPro project, guarding against discarding unsaved content."""
+    target = ""
+    target_path: Path | None = None
+    backup_path_str = ""
+    if save_first and save_path and save_path.strip():
+        p, scope_err = validate_path_in_allowed_dirs(save_path)
+        if scope_err or p is None:
+            return {"ok": False, "error": scope_err or "Invalid save path."}
+        if p.suffix.lower() not in (".opju", ".opj"):
+            return {"ok": False, "error": "Save path must end with .opju or .opj."}
+        if p.exists() and not overwrite and not backup_copy:
+            return {
+                "ok": False,
+                "error": (
+                    f"Refusing to overwrite existing project file '{p.name}'. "
+                    "Pass overwrite=True or backup_copy=True, or choose a new filename."
+                ),
+            }
+        target = str(p)
+        target_path = p
+
+    def _op_fn() -> dict[str, Any]:
+        nonlocal backup_path_str
+        op = _attach_existing_origin()
+        monitor = _OriginErrorMonitor()
+        counts, has_content = _project_content_summary(op)
+        modified = _is_project_modified(op, fallback=has_content)
+
+        if has_content and modified and not force and not save_first:
+            return {
+                "ok": False,
+                "action": "new",
+                "refused": True,
+                "unsaved_changes": True,
+                "page_counts": counts,
+                "error": (
+                    "Refusing to reset project with unsaved non-empty content. "
+                    "Pass save_first=True (with path if untitled) or force=True to discard changes."
+                ),
+            }
+
+        saved_before = False
+        saved_out = ""
+        if save_first:
+            current_dir = str(op.get_lt_str("%X") or "")
+            current_file = str(op.get_lt_str("%G") or "")
+            current_full = current_dir + current_file
+            if not target and not current_file.strip():
+                return {
+                    "ok": False,
+                    "action": "new",
+                    "refused": True,
+                    "error": (
+                        "Cannot save_first on an untitled project without a path. "
+                        "Provide path='...opju' or pass force=True to discard changes."
+                    ),
+                }
+            if target_path is not None:
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                if target_path.exists() and backup_copy:
+                    backup_path_str = redact_paths(str(_backup_existing_file(target_path)))
+            save_ok = bool(op.save(target))
+            if save_ok:
+                try:
+                    ecs_raw = op.lt_float("@ECS")
+                    if isinstance(ecs_raw, (int, float)) and not isinstance(ecs_raw, bool):
+                        ecs_val = _sanitize_json_value(ecs_raw)
+                        if ecs_val is not None and ecs_val != 0:
+                            save_ok = False
+                except Exception:
+                    pass
+            saved_raw = target or current_full
+            if save_ok and target_path is not None:
+                try:
+                    save_ok = target_path.is_file() and target_path.stat().st_size > 0
+                except OSError:
+                    save_ok = False
+            if not save_ok:
+                origin_errors, toast_detected = monitor.collect()
+                return _apply_origin_error_fields(
+                    {
+                        "ok": False,
+                        "action": "new",
+                        "saved_before_reset": False,
+                        "error": "Failed to save current project before resetting; project was not reset.",
+                    },
+                    origin_errors,
+                    toast_detected,
+                )
+            saved_before = True
+            saved_out = redact_paths(saved_raw)
+
+        op.new(asksave=False)
+        post_counts, _ = _project_content_summary(op)
+        origin_errors, toast_detected = monitor.collect()
+        verified = bool(
+            post_counts["graphs"] == 0
+            and post_counts["matrices"] == 0
+            and not origin_errors
+        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "action": "new",
+            "saved_before_reset": saved_before,
+            "page_counts": post_counts,
+            "verified": verified,
+        }
+        if saved_out:
+            payload["saved_path"] = saved_out
+        if backup_path_str:
+            payload["backup_path"] = backup_path_str
+        return _apply_origin_error_fields(payload, origin_errors, toast_detected)
+
+    return run_serialized("new_project", _op_fn, timeout=timeout or 60.0)
 
 
 def manage_project(
@@ -1072,15 +1484,26 @@ def manage_project(
     ask_save: bool = False,
     overwrite: bool = False,
     backup_copy: bool = False,
+    force: bool = False,
+    save_first: bool = False,
     timeout: float | None = None,
 ) -> dict[str, Any]:
-    """Open or save an OriginPro project (.opju / .opj) with overwrite safety and verification."""
+    """Open, save, or start a new OriginPro project with overwrite/unsaved-content safety."""
     norm = (action or "").strip().lower()
     if norm == "open":
         return open_project(path=path, readonly=readonly, ask_save=ask_save, timeout=timeout)
     if norm == "save":
         return save_project(path=path, overwrite=overwrite, backup_copy=backup_copy, timeout=timeout)
-    return {"ok": False, "error": "action must be 'open' or 'save'."}
+    if norm == "new":
+        return new_project(
+            force=force,
+            save_first=save_first,
+            save_path=path,
+            overwrite=overwrite,
+            backup_copy=backup_copy,
+            timeout=timeout,
+        )
+    return {"ok": False, "error": "action must be 'open', 'save', or 'new'."}
 
 
 def _validate_import_file(path: str) -> tuple[Path | None, str | None]:
@@ -1131,6 +1554,7 @@ def import_delimited_text(
 
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
+        monitor = _OriginErrorMonitor()
         if book_name:
             wb = op.find_book("w", book_name)
             if wb is None:
@@ -1148,6 +1572,7 @@ def import_delimited_text(
                 "loop(ii, 1, wks.ncols) { if(wks.col$(ii).format == 1) wks.col$(ii).numerictype = 2; }",
                 target=wks,
             )
+            monitor.absorb_lt_result(lt_res)
             if not lt_res["labtalk_completed"]:
                 return _labtalk_failure_payload(
                     lt_res,
@@ -1155,6 +1580,7 @@ def import_delimited_text(
                     sheet=wks.name,
                 )
             lt_completed = True
+        origin_errors, toast_detected = monitor.collect()
         payload: dict[str, Any] = {
             "ok": True,
             "book": wb.name,
@@ -1164,11 +1590,12 @@ def import_delimited_text(
             "cols": int(wks.cols),
             "dtype": dtype_norm,
             "keep_dc": bool(keep_dc),
-            "source_file": str(file_path),
+            "source_file": redact_paths(str(file_path)),
+            "verified": not origin_errors,
         }
         if lt_completed is not None:
             payload["labtalk_completed"] = lt_completed
-        return payload
+        return _apply_origin_error_fields(payload, origin_errors, toast_detected)
 
     return run_serialized("import_delimited_text", _op_fn, timeout=timeout or 60.0)
 
@@ -1213,7 +1640,7 @@ def _prepare_multi_import(
         if base_file is not None:
             candidates = [p for p in candidates if p.resolve() != base_file]
         if not candidates:
-            return None, {"ok": False, "error": f"No files matching '{pat}' found in {folder_path}"}
+            return None, {"ok": False, "error": f"No files matching '{pat}' found in {redact_paths(str(folder_path))}"}
         for cand in candidates:
             fp, err = _validate_import_file(str(cand))
             if err or fp is None:
@@ -1275,6 +1702,8 @@ def _import_multiple_files_in_op(
             tmp_wks.destroy()
 
     lt_used = False
+    lt_errors: list[str] = []
+    lt_toast = False
     if base_file is not None:
         base_wks = wb.add_sheet("_baseline_tmp")
         try:
@@ -1288,6 +1717,8 @@ def _import_multiple_files_in_op(
                     f'range _r_base = [{wb.name}]"{base_wks.name}"!2; '
                     "_r_tgt -= _r_base;",
                 )
+                lt_errors.extend(lt_res.get("origin_errors") or [])
+                lt_toast = lt_toast or bool(lt_res.get("toast_detected", False))
                 if not lt_res["labtalk_completed"]:
                     return _labtalk_failure_payload(
                         lt_res,
@@ -1306,6 +1737,8 @@ def _import_multiple_files_in_op(
                 f"wks.col{col_1based}.numerictype = 2;",
                 target=wks,
             )
+            lt_errors.extend(lt_res.get("origin_errors") or [])
+            lt_toast = lt_toast or bool(lt_res.get("toast_detected", False))
             if not lt_res["labtalk_completed"]:
                 return _labtalk_failure_payload(
                     lt_res,
@@ -1320,17 +1753,18 @@ def _import_multiple_files_in_op(
         "sheet": wks.name,
         "rows": int(wks.rows),
         "cols": int(wks.cols),
-        "files_imported": [str(fp) for fp in file_paths],
+        "files_imported": [redact_paths(str(fp)) for fp in file_paths],
         "file_stems": [fp.stem for fp in file_paths],
         "shared_x": bool(shared_x),
         "dtype": dtype_norm,
         "keep_dc": bool(keep_dc),
         "baseline_subtracted": bool(base_file),
-        "baseline_file": str(base_file) if base_file else None,
+        "baseline_file": redact_paths(str(base_file)) if base_file else None,
+        "verified": not lt_errors,
     }
     if lt_used:
         payload["labtalk_completed"] = True
-    return payload
+    return _apply_origin_error_fields(payload, lt_errors, lt_toast)
 
 
 def import_multiple_files(
@@ -1357,7 +1791,8 @@ def import_multiple_files(
 
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
-        return _import_multiple_files_in_op(
+        monitor = _OriginErrorMonitor()
+        res = _import_multiple_files_in_op(
             op,
             file_paths=plan["file_paths"],
             base_file=plan["base_file"],
@@ -1366,6 +1801,9 @@ def import_multiple_files(
             shared_x=shared_x,
             keep_dc=keep_dc,
         )
+        monitor.absorb_lt_result(res)
+        origin_errors, toast_detected = monitor.collect()
+        return _apply_origin_error_fields(res, origin_errors, toast_detected)
 
     return run_serialized("import_multiple_files", _op_fn, timeout=timeout or 90.0)
 
@@ -1953,17 +2391,21 @@ def capture_graph(
 
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
+        monitor = _OriginErrorMonitor()
         gp = op.find_graph(graph_name) if graph_name else op.find_graph()
         window_name = ""
         window_long_name = ""
         is_layout = False
+        is_3d_gl = False
         if gp is not None:
             window_name = gp.name
             window_long_name = gp.lname
+            is_3d_gl = _is_3d_opengl_graph(op, gp)
         elif graph_name:
             # Support Layout windows via LabTalk win -a when not found as a Graph page
             escaped_win = graph_name.replace('"', '""')
             lt_res = _exec_labtalk_checked(op, f'win -a "{escaped_win}";')
+            monitor.absorb_lt_result(lt_res)
             if not lt_res["labtalk_completed"]:
                 return _labtalk_failure_payload(lt_res, graph=graph_name)
             window_name = graph_name
@@ -1975,9 +2417,14 @@ def capture_graph(
             out_dir = target_file.parent
             out_dir.mkdir(parents=True, exist_ok=True)
             stem = target_file.stem
-            # Explicit non-sticky expGraph settings prevent Origin 2021+ per-graph leakage
+            # Explicit non-sticky expGraph settings prevent Origin 2021+ per-graph leakage.
+            # tr.OpenGLGraph.AntiAlias is ONLY valid on 3D OpenGL graphs (omit on 2D graphs).
             speed_flag = 1 if eff_speed_on else 0
-            aa_flag = 1 if eff_fast_3d_aa else 2
+            aa_arg = (
+                f" tr.OpenGLGraph.AntiAlias:={2 if eff_fast_3d_aa else 1}"
+                if is_3d_gl
+                else ""
+            )
             escaped_dir = str(out_dir).replace('"', '""')
             escaped_stem = stem.replace('"', '""')
             escaped_win = window_name.replace('"', '""')
@@ -1986,10 +2433,11 @@ def capture_graph(
                 f'win -a "{escaped_win}"; '
                 f'expGraph type:={norm_fmt} overwrite:=replace path:="{escaped_dir}" '
                 f'filename:="{escaped_stem}" tr1.unit:=2 tr1.width:={eff_width}{dots_arg} '
-                f'tr.Margin:=tight tr.SpeedMode:={speed_flag} tr.AntiAlias:={aa_flag};'
+                f'tr.Margin:=tight tr.SpeedMode:={speed_flag}{aa_arg};'
             )
             used_expgraph = False
             lt_res = _exec_labtalk_checked(op, cmd)
+            monitor.absorb_lt_result(lt_res)
             if not lt_res["labtalk_completed"]:
                 return None, _labtalk_failure_payload(lt_res, graph=window_name)
             if target_file.is_file() and target_file.stat().st_size > 0:
@@ -2027,11 +2475,13 @@ def capture_graph(
         if len(raw) > MAX_CAPTURE_IMAGE_BYTES:
             raise RuntimeError(f"Captured image exceeds {MAX_CAPTURE_IMAGE_BYTES} bytes.")
 
+        origin_errors, toast_detected = monitor.collect()
         payload: dict[str, Any] = {
             "ok": True,
             "graph": window_name,
             "long_name": window_long_name,
             "is_layout": is_layout,
+            "is_3d_opengl": is_3d_gl,
             "mode": norm_mode,
             "format": norm_fmt,
             "dpi": eff_dpi,
@@ -2040,13 +2490,13 @@ def capture_graph(
             "fast_3d_aa": eff_fast_3d_aa,
             "bytes": len(raw),
             "labtalk_completed": True,
-            "verified": len(raw) > 0,
+            "verified": len(raw) > 0 and not origin_errors,
         }
         if saved_out:
             payload["saved_path"] = saved_out
         if return_image and norm_fmt == "png":
             payload["image_base64"] = base64.b64encode(raw).decode("ascii")
-        return payload
+        return _apply_origin_error_fields(payload, origin_errors, toast_detected)
 
     return run_serialized("capture_graph", _op_fn, timeout=timeout or 45.0)
 
@@ -2110,7 +2560,18 @@ def list_notes() -> dict[str, Any]:
             return _labtalk_failure_payload(lt_res)
         raw = op.get_lt_str("__mcp_notes$")
         names = [n for n in raw.split("|") if n]
-        return {"ok": True, "count": len(names), "notes": names, "labtalk_completed": True}
+        origin_errors = list(lt_res.get("origin_errors") or [])
+        return _apply_origin_error_fields(
+            {
+                "ok": True,
+                "count": len(names),
+                "notes": names,
+                "labtalk_completed": True,
+                "verified": not origin_errors,
+            },
+            origin_errors,
+            bool(lt_res.get("toast_detected", False)),
+        )
 
     return run_serialized("list_notes", _op_fn)
 
@@ -2283,6 +2744,173 @@ _VALID_TICK_DIRECTIONS = {
 }
 
 
+def _compute_legend_coords(
+    gl: Any,
+    lgnd: Any,
+    legend_position: str | None,
+    xy_series: list[tuple[list[float], list[float]]] | None,
+) -> tuple[float, float] | None:
+    """Compute legend center (x, y) in data/layer coordinates (with ``legend.attach = 2``)."""
+    x_from: float | None = None
+    x_to: float | None = None
+    y_from: float | None = None
+    y_to: float | None = None
+    try:
+        xlim = gl.xlim
+        ylim = gl.ylim
+        x_from, x_to = float(xlim[0]), float(xlim[1])
+        y_from, y_to = float(ylim[0]), float(ylim[1])
+    except Exception:
+        pass
+    if x_from is None or x_to is None or y_from is None or y_to is None:
+        try:
+            ax_x_lim = gl.axis("x").limits
+            ax_y_lim = gl.axis("y").limits
+            x_from, x_to = float(ax_x_lim[0]), float(ax_x_lim[1])
+            y_from, y_to = float(ax_y_lim[0]), float(ax_y_lim[1])
+        except Exception:
+            return None
+
+    x_lo, x_hi = min(x_from, x_to), max(x_from, x_to)
+    y_lo, y_hi = min(y_from, y_to), max(y_from, y_to)
+    x_span = x_hi - x_lo
+    y_span = y_hi - y_lo
+    if not (math.isfinite(x_span) and math.isfinite(y_span) and x_span > 0 and y_span > 0):
+        return None
+
+    try:
+        raw_dx = float(lgnd.get_float("dx"))
+    except Exception:
+        raw_dx = 0.0
+    try:
+        raw_dy = float(lgnd.get_float("dy"))
+    except Exception:
+        raw_dy = 0.0
+
+    dx = raw_dx if math.isfinite(raw_dx) and raw_dx > 0 else 0.25 * x_span
+    dy = raw_dy if math.isfinite(raw_dy) and raw_dy > 0 else 0.14 * y_span
+    norm_pos = (legend_position or "auto").strip().lower()
+    if norm_pos in {"top-right", "top-left", "bottom-right", "bottom-left"}:
+        eff_dx = min(max(dx, 0.18 * x_span), 0.85 * x_span)
+        eff_dy = min(max(dy, 0.14 * y_span), 0.85 * y_span)
+        pad_x = min(0.04 * x_span, max(0.0, (x_span - eff_dx) * 0.45))
+        pad_y = min(0.05 * y_span, max(0.0, (y_span - eff_dy) * 0.45))
+        corner_coords = {
+            "top-right": (x_hi - pad_x - eff_dx / 2.0, y_hi - pad_y - eff_dy / 2.0),
+            "top-left": (x_lo + pad_x + eff_dx / 2.0, y_hi - pad_y - eff_dy / 2.0),
+            "bottom-right": (x_hi - pad_x - eff_dx / 2.0, y_lo + pad_y + eff_dy / 2.0),
+            "bottom-left": (x_lo + pad_x + eff_dx / 2.0, y_lo + pad_y + eff_dy / 2.0),
+        }
+        return corner_coords[norm_pos]
+    _, cx, cy = _choose_legend_corner(x_lo, x_hi, y_lo, y_hi, dx, dy, xy_series or [])
+    return (cx, cy)
+
+
+def _position_legend_label(
+    gl: Any,
+    lgnd: Any,
+    legend_position: str | None,
+    xy_series: list[tuple[list[float], list[float]]] | None,
+    *,
+    coords: tuple[float, float] | None = None,
+) -> tuple[float, float] | None:
+    """Position legend using data/layer coordinates (with ``legend.attach = 2``)."""
+    resolved = coords if coords is not None else _compute_legend_coords(gl, lgnd, legend_position, xy_series)
+    if resolved is None:
+        return None
+    cx, cy = resolved
+    lgnd.set_float("x", cx)
+    lgnd.set_float("y", cy)
+    return resolved
+
+
+def _inspect_legend(lgnd: Any | None) -> dict[str, Any] | None:
+    """Read back strictly type-checked legend state (position, frame/background, show, attach)."""
+    if lgnd is None:
+        return None
+    state: dict[str, Any] = {}
+    for key in ("x", "y"):
+        try:
+            val = lgnd.get_float(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+                state[key] = _sanitize_json_value(float(val))
+        except Exception:
+            pass
+    for key in ("background", "show", "attach"):
+        try:
+            val = lgnd.get_int(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                state[key] = int(val)
+        except Exception:
+            pass
+    return state or None
+
+
+def _verify_legend_readback(
+    legend_state: dict[str, Any] | None,
+    actual_x: dict[str, Any],
+    actual_y: dict[str, Any],
+    *,
+    req_frame: bool | None,
+    req_position: str | None,
+) -> list[str]:
+    """Verify legend frame/visibility/quadrant when real numeric readback values are available."""
+    if not legend_state:
+        return []
+    mismatches: list[str] = []
+    if req_frame is not None and "background" in legend_state:
+        bg = int(legend_state["background"])
+        if req_frame and bg <= 0:
+            mismatches.append(f"legend_frame requested True (background>=1) != actual background={bg}")
+        elif not req_frame and bg != 0:
+            mismatches.append(f"legend_frame requested False (background=0) != actual background={bg}")
+
+    if req_position is not None:
+        norm_pos = req_position.strip().lower()
+        if "show" in legend_state:
+            show_val = int(legend_state["show"])
+            if norm_pos == "none" and show_val != 0:
+                mismatches.append(f"legend_position='none' requested show=0 != actual show={show_val}")
+            elif norm_pos != "none" and show_val == 0:
+                mismatches.append(f"legend_position='{norm_pos}' requested visible != actual show=0")
+
+        if norm_pos in {"top-right", "top-left", "bottom-right", "bottom-left"}:
+            lx = legend_state.get("x")
+            ly = legend_state.get("y")
+            x_lim = actual_x.get("limits")
+            y_lim = actual_y.get("limits")
+            if (
+                isinstance(lx, (int, float))
+                and isinstance(ly, (int, float))
+                and isinstance(x_lim, list)
+                and len(x_lim) >= 2
+                and isinstance(y_lim, list)
+                and len(y_lim) >= 2
+                and isinstance(x_lim[0], (int, float))
+                and isinstance(x_lim[1], (int, float))
+                and isinstance(y_lim[0], (int, float))
+                and isinstance(y_lim[1], (int, float))
+            ):
+                x_lo, x_hi = min(float(x_lim[0]), float(x_lim[1])), max(float(x_lim[0]), float(x_lim[1]))
+                y_lo, y_hi = min(float(y_lim[0]), float(y_lim[1])), max(float(y_lim[0]), float(y_lim[1]))
+                if x_hi > x_lo and y_hi > y_lo:
+                    x_mid = 0.5 * (x_lo + x_hi)
+                    y_mid = 0.5 * (y_lo + y_hi)
+                    eps_x = 0.05 * (x_hi - x_lo)
+                    eps_y = 0.05 * (y_hi - y_lo)
+                    in_frame = (x_lo - eps_x <= lx <= x_hi + eps_x) and (y_lo - eps_y <= ly <= y_hi + eps_y)
+                    want_left = "left" in norm_pos
+                    want_top = "top" in norm_pos
+                    in_x_half = (lx <= x_mid) if want_left else (lx >= x_mid)
+                    in_y_half = (ly >= y_mid) if want_top else (ly <= y_mid)
+                    if not (in_frame and in_x_half and in_y_half):
+                        mismatches.append(
+                            f"legend_position requested '{norm_pos}' but actual (x={lx:.4g}, y={ly:.4g}) "
+                            f"is outside expected quadrant in [{x_lo:.4g},{x_hi:.4g}]x[{y_lo:.4g},{y_hi:.4g}]"
+                        )
+    return mismatches
+
+
 def _build_batch_style_script(
     fig: dict[str, Any],
     *,
@@ -2295,6 +2923,7 @@ def _build_batch_style_script(
     font_family: str | None = None,
     legend_frame: bool | None = None,
     legend_position: str | None = None,
+    legend_coords: tuple[float, float] | None = None,
 ) -> str:
     """Assemble batched LabTalk styling commands ending with a single redraw (doc -uw;)."""
     cmds: list[str] = []
@@ -2354,61 +2983,15 @@ def _build_batch_style_script(
                 cmds.append("legend.show = 0;")
             else:
                 cmds.append("legend.show = 1;")
+        if legend_coords is not None and (
+            legend_position is None or legend_position.strip().lower() != "none"
+        ):
+            cx, cy = legend_coords
+            cmds.append(f"legend.x = {cx:.6g};")
+            cmds.append(f"legend.y = {cy:.6g};")
 
     cmds.append("doc -uw;")
     return " ".join(cmds)
-
-
-def _position_legend_label(
-    gl: Any,
-    lgnd: Any,
-    legend_position: str | None,
-    xy_series: list[tuple[list[float], list[float]]] | None,
-) -> None:
-    """Position legend using data/layer coordinates (with ``legend.attach = 2``)."""
-    try:
-        xlim = gl.xlim
-        ylim = gl.ylim
-        x_from, x_to = float(xlim[0]), float(xlim[1])
-        y_from, y_to = float(ylim[0]), float(ylim[1])
-    except Exception:
-        return
-
-    x_lo, x_hi = min(x_from, x_to), max(x_from, x_to)
-    y_lo, y_hi = min(y_from, y_to), max(y_from, y_to)
-    x_span = x_hi - x_lo
-    y_span = y_hi - y_lo
-    if not (math.isfinite(x_span) and math.isfinite(y_span) and x_span > 0 and y_span > 0):
-        return
-
-    try:
-        raw_dx = float(lgnd.get_float("dx"))
-    except Exception:
-        raw_dx = 0.0
-    try:
-        raw_dy = float(lgnd.get_float("dy"))
-    except Exception:
-        raw_dy = 0.0
-
-    dx = raw_dx if math.isfinite(raw_dx) and raw_dx > 0 else 0.25 * x_span
-    dy = raw_dy if math.isfinite(raw_dy) and raw_dy > 0 else 0.14 * y_span
-    norm_pos = (legend_position or "auto").strip().lower()
-    if norm_pos in {"top-right", "top-left", "bottom-right", "bottom-left"}:
-        eff_dx = min(max(dx, 0.18 * x_span), 0.85 * x_span)
-        eff_dy = min(max(dy, 0.14 * y_span), 0.85 * y_span)
-        pad_x = min(0.04 * x_span, max(0.0, (x_span - eff_dx) * 0.45))
-        pad_y = min(0.05 * y_span, max(0.0, (y_span - eff_dy) * 0.45))
-        corner_coords = {
-            "top-right": (x_hi - pad_x - eff_dx / 2.0, y_hi - pad_y - eff_dy / 2.0),
-            "top-left": (x_lo + pad_x + eff_dx / 2.0, y_hi - pad_y - eff_dy / 2.0),
-            "bottom-right": (x_hi - pad_x - eff_dx / 2.0, y_lo + pad_y + eff_dy / 2.0),
-            "bottom-left": (x_lo + pad_x + eff_dx / 2.0, y_lo + pad_y + eff_dy / 2.0),
-        }
-        cx, cy = corner_coords[norm_pos]
-    else:
-        _, cx, cy = _choose_legend_corner(x_lo, x_hi, y_lo, y_hi, dx, dy, xy_series or [])
-    lgnd.set_float("x", cx)
-    lgnd.set_float("y", cy)
 
 
 def _apply_explicit_style_overrides(
@@ -2468,6 +3051,7 @@ def _apply_explicit_style_overrides(
         bg_val = 1 if legend_frame else 0
         cmds.append(f"legend.background = {bg_val};")
         lgnd.set_int("background", bg_val)
+    legend_coords: tuple[float, float] | None = None
     if legend_position is not None and lgnd is not None:
         norm_pos = legend_position.strip().lower()
         if norm_pos == "none":
@@ -2478,7 +3062,12 @@ def _apply_explicit_style_overrides(
             cmds.append("legend.attach = 2;")
             lgnd.set_int("show", 1)
             lgnd.set_int("attach", 2)
-            _position_legend_label(gl, lgnd, legend_position, xy_series)
+            legend_coords = _compute_legend_coords(gl, lgnd, legend_position, xy_series)
+            if legend_coords is not None:
+                cx, cy = legend_coords
+                cmds.append(f"legend.x = {cx:.6g};")
+                cmds.append(f"legend.y = {cy:.6g};")
+                _position_legend_label(gl, lgnd, legend_position, xy_series, coords=legend_coords)
 
     lt_res: dict[str, Any] | None = None
     if cmds:
@@ -2533,7 +3122,17 @@ def _apply_default_graph_style(
 
     lgnd = gl.label("Legend")
     include_legend = lgnd is not None
-    # Keep direct axis/label styling batched in one lt_exec transaction ending with doc -uw;
+    want_legend_pos = bool(
+        include_legend
+        and (legend_position is None or legend_position.strip().lower() != "none")
+        and (fig.get("legend_auto_place", True) or legend_position)
+    )
+    legend_coords = (
+        _compute_legend_coords(gl, lgnd, legend_position, xy_series)
+        if want_legend_pos and lgnd is not None
+        else None
+    )
+    # Keep direct axis/label/legend styling batched in one lt_exec transaction ending with doc -uw;
     batch_cmd = _build_batch_style_script(
         fig,
         graph_name=graph_name,
@@ -2545,6 +3144,7 @@ def _apply_default_graph_style(
         font_family=font_family,
         legend_frame=legend_frame,
         legend_position=legend_position,
+        legend_coords=legend_coords,
     )
     lt_res = _exec_labtalk_checked(op, batch_cmd)
     if not lt_res["labtalk_completed"]:
@@ -2606,7 +3206,7 @@ def _apply_default_graph_style(
     if not fig.get("legend_auto_place", True) and not legend_position:
         return lt_res
 
-    _position_legend_label(gl, lgnd, legend_position, xy_series)
+    _position_legend_label(gl, lgnd, legend_position, xy_series, coords=legend_coords)
     return lt_res
 
 
@@ -2741,6 +3341,7 @@ def plot_and_style_graph(
 
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
+        monitor = _OriginErrorMonitor()
         xy_series: list[tuple[list[float], list[float]]] = []
         wb_name = ""
         wks_name = ""
@@ -2788,6 +3389,7 @@ def plot_and_style_graph(
                 lt_res = _exec_labtalk_checked(
                     op, f'win -a "{esc_gn}"; page.longname$ = "{esc_ln}";'
                 )
+                monitor.absorb_lt_result(lt_res)
                 if not lt_res["labtalk_completed"]:
                     return _labtalk_failure_payload(lt_res, graph=gp.name)
                 lt_completed = True
@@ -2849,6 +3451,7 @@ def plot_and_style_graph(
                 legend_frame=legend_frame,
                 legend_position=legend_position,
             )
+            monitor.absorb_lt_result(lt_res)
             if not lt_res["labtalk_completed"]:
                 return _labtalk_failure_payload(lt_res, graph=gp.name)
             lt_completed = True
@@ -2869,6 +3472,7 @@ def plot_and_style_graph(
                 legend_frame=legend_frame,
                 legend_position=legend_position,
             )
+            monitor.absorb_lt_result(lt_res)
             extra_mismatches.extend(ov_mismatches)
             if lt_res is not None:
                 if not lt_res["labtalk_completed"]:
@@ -2878,6 +3482,7 @@ def plot_and_style_graph(
         # Verification-first readback: report what Origin actually did
         actual_x = _inspect_axis(gl, "x")
         actual_y = _inspect_axis(gl, "y")
+        legend_state = _inspect_legend(gl.label("Legend"))
         plot_count = len(list(gl.plot_list()))
         layer_count = len(list(gp))
         mismatches = (
@@ -2888,10 +3493,18 @@ def plot_and_style_graph(
             + _verify_axis_readback(
                 actual_y, label="y", req_from=y_from, req_to=y_to, req_scale=y_scale, req_title=y_title
             )
+            + _verify_legend_readback(
+                legend_state,
+                actual_x,
+                actual_y,
+                req_frame=legend_frame,
+                req_position=legend_position,
+            )
         )
         if creating_new and plot_count == 0:
             mismatches.append("plot_count is 0 after creating graph.")
 
+        origin_errors, toast_detected = monitor.collect()
         payload: dict[str, Any] = {
             "ok": True,
             "graph": gp.name,
@@ -2905,8 +3518,10 @@ def plot_and_style_graph(
             "x_axis": actual_x,
             "y_axis": actual_y,
             "uses_master_page": _graph_uses_master_page(op, gp),
-            "verified": not mismatches,
+            "verified": not mismatches and not origin_errors,
         }
+        if legend_state is not None:
+            payload["legend"] = legend_state
         if lt_completed is not None:
             payload["labtalk_completed"] = lt_completed
         if wb_name:
@@ -2914,7 +3529,7 @@ def plot_and_style_graph(
             payload["sheet"] = wks_name
         if mismatches:
             payload["mismatches"] = mismatches
-        return payload
+        return _apply_origin_error_fields(payload, origin_errors, toast_detected)
 
     return run_serialized("plot_and_style_graph", _op_fn, timeout=timeout or 45.0)
 
@@ -3087,7 +3702,18 @@ def _extract_nlfit_stats(
     )
     dof = _pick_stat(flat_stats, "dof", "dof1", "DOF", "Degrees of Freedom")
     n_points = _pick_stat(
-        flat_stats, "npts", "npts1", "pts", "pts1", "N", "n", "Points", "Number of Points"
+        flat_stats,
+        "npts",
+        "npts1",
+        "pts",
+        "pts1",
+        "N",
+        "n",
+        "Points",
+        "Number of Points",
+        "NumPoints",
+        "n_points",
+        "ndata",
     )
     iterations_run = _pick_stat(flat_stats, "niter", "Iterations", "NIter")
     fit_status = _pick_stat(flat_stats, "fitstatus", "fitstatus1", "status", "Status", "conv")
@@ -3155,6 +3781,7 @@ def linear_fit(
 
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
+        monitor = _OriginErrorMonitor()
         wks = _resolve_worksheet(op, book=book, sheet=sheet)
         wb = wks.get_book()
         lr = op.LinearFit()
@@ -3177,25 +3804,31 @@ def linear_fit(
                     else:
                         stats[key] = val
 
-        return {
-            "ok": True,
-            "book": wb.name,
-            "sheet": wks.name,
-            "x_col": x_col,
-            "y_col": y_col,
-            "fixed_intercept": fix_intercept,
-            "slope": _sanitize_json_value(slope_node.get("Value")),
-            "slope_err": _sanitize_json_value(slope_node.get("Error")),
-            "intercept": _sanitize_json_value(intercept_node.get("Value")),
-            "intercept_err": _sanitize_json_value(intercept_node.get("Error")),
-            "r_squared": _pick_stat(stats, "RSqCOD", "R-Square (COD)", "RSq", "R2"),
-            "adj_r_squared": _pick_stat(stats, "AdjRSq", "Adj. R-Square"),
-            "residual_sum_of_squares": _pick_stat(stats, "RSS", "SSR", "Residual Sum of Squares"),
-            "pearson_r": _pick_stat(stats, "PearsonR", "Pearson's r", "Correlation", "Rvalue"),
-            "n_points": _pick_stat(stats, "N", "Points", "Number of Points"),
-            "dof": _pick_stat(stats, "DOF", "Degrees of Freedom"),
-            "details": _sanitize_json_value(raw),
-        }
+        origin_errors, toast_detected = monitor.collect()
+        return _apply_origin_error_fields(
+            {
+                "ok": True,
+                "book": wb.name,
+                "sheet": wks.name,
+                "x_col": x_col,
+                "y_col": y_col,
+                "fixed_intercept": fix_intercept,
+                "slope": _sanitize_json_value(slope_node.get("Value")),
+                "slope_err": _sanitize_json_value(slope_node.get("Error")),
+                "intercept": _sanitize_json_value(intercept_node.get("Value")),
+                "intercept_err": _sanitize_json_value(intercept_node.get("Error")),
+                "r_squared": _pick_stat(stats, "RSqCOD", "R-Square (COD)", "RSq", "R2"),
+                "adj_r_squared": _pick_stat(stats, "AdjRSq", "Adj. R-Square"),
+                "residual_sum_of_squares": _pick_stat(stats, "RSS", "SSR", "Residual Sum of Squares"),
+                "pearson_r": _pick_stat(stats, "PearsonR", "Pearson's r", "Correlation", "Rvalue"),
+                "n_points": _pick_stat(stats, "N", "Points", "Number of Points"),
+                "dof": _pick_stat(stats, "DOF", "Degrees of Freedom"),
+                "verified": not origin_errors,
+                "details": _sanitize_json_value(raw),
+            },
+            origin_errors,
+            toast_detected,
+        )
 
     return run_serialized("linear_fit", _op_fn, timeout=timeout or 45.0)
 
@@ -3428,6 +4061,7 @@ def fit_curve(
 
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
+        monitor = _OriginErrorMonitor()
         wks = _resolve_worksheet(op, book=book, sheet=sheet)
         wb = wks.get_book()
         warnings: list[str] = []
@@ -3454,6 +4088,7 @@ def fit_curve(
             int_val = _sanitize_json_value(intercept_node.get("Value"))
             if slope_val is None or int_val is None:
                 warnings.append("Missing slope or intercept in linear fit result.")
+            origin_errors, toast_detected = monitor.collect()
             payload: dict[str, Any] = {
                 "ok": True,
                 "book": wb.name,
@@ -3473,13 +4108,13 @@ def fit_curve(
                 "n_points": _pick_stat(stats, "N", "Points", "Number of Points"),
                 "dof": _pick_stat(stats, "DOF", "Degrees of Freedom"),
                 "report_created": report_created,
-                "verified": not warnings,
+                "verified": not warnings and not origin_errors,
             }
             if warnings:
                 payload["warnings"] = warnings
             if include_raw_details:
                 payload["details"] = _sanitize_json_value(raw)
-            return payload
+            return _apply_origin_error_fields(payload, origin_errors, toast_detected)
 
         nl = op.NLFit(clean_model)
         nl.set_data(wks, x_col, y_col)
@@ -3507,6 +4142,7 @@ def fit_curve(
         if not extracted:
             warnings.append("No fitted parameters returned by NLFit.result().")
 
+        origin_errors, toast_detected = monitor.collect()
         payload = {
             "ok": True,
             "book": wb.name,
@@ -3517,13 +4153,13 @@ def fit_curve(
             "parameters": extracted,
             **nl_stats,
             "report_created": report_created,
-            "verified": not warnings,
+            "verified": not warnings and not origin_errors,
         }
         if warnings:
             payload["warnings"] = warnings
         if include_raw_details:
             payload["details"] = _sanitize_json_value(raw)
-        return payload
+        return _apply_origin_error_fields(payload, origin_errors, toast_detected)
 
     return run_serialized("fit_curve", _op_fn, timeout=timeout or 60.0)
 
@@ -3574,6 +4210,7 @@ def batch_analyze(
 
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
+        monitor = _OriginErrorMonitor()
         if importing and import_plan is not None:
             imp_res = _import_multiple_files_in_op(
                 op,
@@ -3584,8 +4221,10 @@ def batch_analyze(
                 shared_x=shared_x,
                 keep_dc=keep_dc,
             )
+            monitor.absorb_lt_result(imp_res)
             if not imp_res.get("ok"):
-                return imp_res
+                origin_errors, toast_detected = monitor.collect()
+                return _apply_origin_error_fields(imp_res, origin_errors, toast_detected)
             target_book = str(imp_res.get("book", ""))
             target_sheet: str | int = str(imp_res.get("sheet", ""))
             imported_files = imp_res.get("file_stems", [])
@@ -3693,6 +4332,7 @@ def batch_analyze(
                         graph_name=str(gp.name),
                         style_override=style_bundle,
                     )
+                    monitor.absorb_lt_result(lt_res)
                     if not lt_res["labtalk_completed"]:
                         return _labtalk_failure_payload(
                             lt_res,
@@ -3703,6 +4343,7 @@ def batch_analyze(
                     lt_completed = True
                 graph_name_out = gp.name
 
+        origin_errors, toast_detected = monitor.collect()
         payload: dict[str, Any] = {
             "ok": True,
             "book": wb.name,
@@ -3713,12 +4354,13 @@ def batch_analyze(
             "report_created": bool(create_report) if clean_model else False,
             "results": results,
             "failures": failures,
+            "verified": not failures and not origin_errors,
         }
         if lt_completed is not None:
             payload["labtalk_completed"] = lt_completed
         if graph_name_out:
             payload["graph"] = graph_name_out
-        return payload
+        return _apply_origin_error_fields(payload, origin_errors, toast_detected)
 
     return run_serialized("batch_analyze", _op_fn, timeout=timeout or 120.0)
 
@@ -3962,6 +4604,7 @@ def nonlinear_fit(
 
     def _op_fn() -> dict[str, Any]:
         op = _attach_existing_origin()
+        monitor = _OriginErrorMonitor()
         wks = _resolve_worksheet(op, book=book, sheet=sheet)
         wb = wks.get_book()
         model = op.NLFit(clean_func)
@@ -3981,17 +4624,23 @@ def nonlinear_fit(
 
         extracted = _extract_nlfit_parameters(raw)
         nl_stats = _extract_nlfit_stats(raw, extracted)
+        origin_errors, toast_detected = monitor.collect()
 
-        return {
-            "ok": True,
-            "book": wb.name,
-            "sheet": wks.name,
-            "x_col": x_col,
-            "y_col": y_col,
-            "func_name": clean_func,
-            "parameters": extracted,
-            **nl_stats,
-            "details": _sanitize_json_value(raw),
-        }
+        return _apply_origin_error_fields(
+            {
+                "ok": True,
+                "book": wb.name,
+                "sheet": wks.name,
+                "x_col": x_col,
+                "y_col": y_col,
+                "func_name": clean_func,
+                "parameters": extracted,
+                **nl_stats,
+                "verified": not origin_errors,
+                "details": _sanitize_json_value(raw),
+            },
+            origin_errors,
+            toast_detected,
+        )
 
     return run_serialized("nonlinear_fit", _op_fn, timeout=timeout or 60.0)

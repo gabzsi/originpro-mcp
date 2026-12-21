@@ -567,6 +567,7 @@ def _ensure_postings(index: _KnowledgeIndex) -> None:
             combined_tokens = set(_TOKEN_RE.findall(doc_obj.text_lower))
             combined_tokens.update(_TOKEN_RE.findall(meta.title_lower))
             combined_tokens.update(_TOKEN_RE.findall(meta.tags_lower))
+            combined_tokens.update(_TOKEN_RE.findall(meta.doc_id.lower()))
             for tok in combined_tokens:
                 tokens_map[tok].append(idx)
 
@@ -734,7 +735,13 @@ def search_knowledge(
     for doc_idx in candidate_indices:
         meta = index.metas[doc_idx]
         title_lower = meta.title_lower
+        doc_id_lower = meta.doc_id.lower()
         title_score = 0.0
+
+        if q_lower == doc_id_lower:
+            title_score += 180.0
+        elif q_lower in doc_id_lower:
+            title_score += 40.0
 
         if q_lower == title_lower:
             title_score += 160.0
